@@ -2,7 +2,6 @@
 Minimal TikTok account watcher and downloader written in Rust.
 It watches configured TikTok accounts, keeps a JSON state of seen videos, and downloads missing videos using `yt-dlp`, while logging activity to a JSON log file.
 
-
 ### Requirements
 - Rust toolchain (edition 2021)
 

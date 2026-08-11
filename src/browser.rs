@@ -10,17 +10,17 @@ use headless_chrome::{
     protocol::cdp::Network::{Cookie, CookieParam, CookieSameSite, SetCookies},
     Browser,
 };
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
 use std::{
     collections::HashSet,
     ffi::OsStr,
     fs,
     path::PathBuf,
     process::Command,
-    sync::Arc,
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
-#[cfg(windows)]
-use std::os::windows::process::CommandExt;
 
 const SESSION_COOKIE_NAMES: &[&str] = &[
     "sid_tt",
@@ -122,11 +122,139 @@ pub struct BrowserSession {
     browser: Option<LoggedBrowser>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VideoCandidate {
+    pub url: String,
+    pub mime_type: String,
+    pub source: &'static str,
+}
+
 impl BrowserSession {
     pub fn tab(&self) -> Result<&Arc<headless_chrome::Tab>> {
         self.tab
             .as_ref()
             .ok_or_else(|| anyhow!("browser session closed"))
+    }
+
+    pub fn video_candidates(&self, video_url: &str, video_id: i64) -> Result<Vec<VideoCandidate>> {
+        const HANDLER_NAME: &str = "tta-browser-video-candidates";
+        const PLAYBACK_WAIT: Duration = Duration::from_secs(6);
+
+        let tab = self.tab()?;
+        let observed = Arc::new(Mutex::new(Vec::<VideoCandidate>::new()));
+        let observed_for_handler = Arc::clone(&observed);
+        let _ = tab.deregister_response_handling(HANDLER_NAME);
+        tab.register_response_handling(
+            HANDLER_NAME,
+            Box::new(move |event, _fetch_body| {
+                let response = event.response;
+                let mime = response.mime_type.to_ascii_lowercase();
+                let url = response.url;
+                let looks_like_video = mime.starts_with("video/")
+                    || url.contains("/video/tos/")
+                    || url.contains("video_id=")
+                    || url.contains("mime_type=video");
+                if response.status >= 200 && response.status < 400 && looks_like_video {
+                    if let Ok(mut candidates) = observed_for_handler.lock() {
+                        candidates.push(VideoCandidate {
+                            url,
+                            mime_type: mime,
+                            source: "network",
+                        });
+                    }
+                }
+            }),
+        )?;
+
+        let capture_result = (|| -> Result<()> {
+            Log::info(format!(
+                "browser download: opening video {video_id} in authenticated tab"
+            ));
+            tab.navigate_to(video_url)
+                .with_context(|| format!("navigate to video {video_id}"))?;
+            tab.wait_until_navigated()
+                .with_context(|| format!("wait for video {video_id} navigation"))?;
+            tab.wait_for_element_with_custom_timeout("video", Duration::from_secs(20))
+                .with_context(|| format!("wait for playable video element {video_id}"))?;
+            tab.evaluate(
+                r#"
+                (async function() {
+                    const videos = Array.from(document.querySelectorAll('video'));
+                    for (const video of videos) {
+                        video.muted = true;
+                        try { await video.play(); } catch (_) {}
+                    }
+                    return videos.length;
+                })()
+                "#,
+                true,
+            )
+            .with_context(|| format!("start video {video_id} playback"))?;
+            std::thread::sleep(PLAYBACK_WAIT);
+
+            let dom_urls = tab
+                .evaluate(
+                    r#"
+                    (function() {
+                        const urls = [];
+                        for (const video of document.querySelectorAll('video')) {
+                            for (const value of [video.currentSrc, video.src]) {
+                                if (typeof value === 'string' && value.startsWith('https://')) urls.push(value);
+                            }
+                            for (const source of video.querySelectorAll('source')) {
+                                if (typeof source.src === 'string' && source.src.startsWith('https://')) urls.push(source.src);
+                            }
+                        }
+                        return Array.from(new Set(urls));
+                    })()
+                    "#,
+                    true,
+                )
+                .with_context(|| format!("read video element sources for {video_id}"))?
+                .value
+                .and_then(|value| value.as_array().cloned())
+                .unwrap_or_default();
+
+            if let Ok(mut candidates) = observed.lock() {
+                for value in dom_urls {
+                    if let Some(url) = value.as_str() {
+                        candidates.push(VideoCandidate {
+                            url: url.to_string(),
+                            mime_type: "video/mp4".to_string(),
+                            source: "video-element",
+                        });
+                    }
+                }
+            }
+            Ok(())
+        })();
+        let _ = tab.deregister_response_handling(HANDLER_NAME);
+        capture_result?;
+
+        let mut candidates = observed
+            .lock()
+            .map_err(|_| anyhow!("video candidate collector was poisoned"))?
+            .clone();
+        candidates.retain(|candidate| candidate.url.starts_with("https://"));
+        candidates.sort_by_key(|candidate| {
+            if candidate.source == "video-element" {
+                0
+            } else {
+                1
+            }
+        });
+        let mut seen = HashSet::new();
+        candidates.retain(|candidate| seen.insert(candidate.url.clone()));
+        if candidates.is_empty() {
+            return Err(anyhow!(
+                "video {video_id} played but no downloadable HTTPS media source was observed"
+            ));
+        }
+        Log::dev(format!(
+            "[browser-download] video {video_id}: collected {} media candidate(s)",
+            candidates.len()
+        ));
+        Ok(candidates)
     }
 }
 //v1
@@ -407,43 +535,6 @@ pub fn load_cookie_params() -> Result<Vec<CookieParam>> {
     Ok(params)
 }
 //v0
-pub fn cookie_params_to_netscape_cookies_txt(params: &[CookieParam]) -> String {
-    let mut lines: Vec<String> = vec![
-        "# Netscape HTTP Cookie File".to_string(),
-        "# https://curl.se/docs/http-cookies.html".to_string(),
-    ];
-    for p in params {
-        let domain = p.domain.as_deref().unwrap_or(".tiktok.com");
-        let include_subdomains = if domain.starts_with('.') {
-            "TRUE"
-        } else {
-            "FALSE"
-        };
-        let path = p.path.as_deref().unwrap_or("/");
-        let secure = if p.secure.unwrap_or(false) {
-            "TRUE"
-        } else {
-            "FALSE"
-        };
-        let expiration = match p.expires {
-            Some(t) if t > 0.0 => t as i64,
-            _ => 0,
-        };
-        lines.push(format!(
-            "{}\t{}\t{}\t{}\t{}\t{}\t{}",
-            domain, include_subdomains, path, secure, expiration, p.name, p.value
-        ));
-    }
-    format!("{}\n", lines.join("\n"))
-}
-//v0
-pub fn write_ytdlp_cookie_jar(params: &[CookieParam]) -> Result<PathBuf> {
-    let path = state_dir().join("ytdlp_cookies.txt");
-    let content = cookie_params_to_netscape_cookies_txt(params);
-    atomic_write_text(&path, &content)?;
-    Ok(path)
-}
-//v0
 pub fn save_cookies(cookies: &[CookieParam]) -> Result<()> {
     let path = cookies_path()?;
 
@@ -482,7 +573,6 @@ pub fn save_cookies(cookies: &[CookieParam]) -> Result<()> {
 
     let json_str = serde_json::to_string_pretty(&root)?;
     atomic_write_text(std::path::Path::new(&path), &json_str)?;
-    write_ytdlp_cookie_jar(cookies)?;
     Ok(())
 }
 //v0

@@ -1,14 +1,12 @@
 ## Tiktok Archiver
 Minimal TikTok account watcher and downloader written in Rust (v1.1.0).
-It watches configured TikTok accounts, keeps a JSON state of seen videos, and downloads missing videos using `yt-dlp`, while logging activity to level-specific log files under `state/`.
+It watches configured TikTok accounts, keeps a JSON state of seen videos, and downloads missing videos through an authenticated Chrome session while logging activity to level-specific log files under `state/`.
 
 
 ### Requirements
 - Rust toolchain (edition 2021)
-- Google Chrome (used via `headless_chrome` for profile scraping)
-- Windows (the app downloads `yt-dlp.exe`, uses Windows process flags, and shows native alerts on critical failure)
-
-`yt-dlp` is downloaded automatically into `state/` on first run if it is not already present.
+- Google Chrome (used via `headless_chrome` for discovery, playback, and media-source capture)
+- Windows (the app uses Windows process flags and shows native alerts on critical failure)
 
 ### Install from release
 Pre-built Windows executables are published on every push to `master` via GitHub Actions. Download the latest `.exe` from the [Releases](https://github.com/Tariq-Sekhri/Tiktok-Archiver/releases) page, place `config.yaml` next to it, and run it directly. State files are created in a `state/` folder beside the executable.
@@ -61,13 +59,14 @@ cargo run dev
 
 Each poll cycle:
 - Launches a headless Chrome session (visible in `dev` mode) using saved cookies
-- Visits each tracked account’s profile, scrolls until no new video IDs appear, and parses links from the page HTML
-- Optionally checks the signed‑in account’s Favorites tab when `download_fav` is enabled
+- Optionally checks the signed‑in account’s Favorites tab, scrolling until no new video IDs appear
+- Opens each pending Favorite one at a time, starts playback, captures TikTok's browser-provided media source, and verifies the MP4 before recording success
+- Visits each tracked account’s profile, scrolls until no new video IDs appear, then downloads that profile's pending videos through the same signed-in browser session
 - Appends newly discovered videos into `state/seen_videos.json`
-- Downloads any pending videos to `<download_dir>/<username>/<video_id>.mp4` (or `<download_dir>/favs/` for favorites)
+- Downloads to `<download_dir>/<username>/<video_id>.mp4` (or `<download_dir>/favs/` for favorites), one video at a time with a delay between videos
 - Waits 5 minutes, then repeats
 
-Downloads retry up to 5 times per video; after that the video is marked unavailable and skipped.
+Each completed file is written as a partial file, checked for a valid MP4 container, then moved into place. Failed downloads retain durable retry state and are paused after the configured failure threshold.
 
 If every poll cycle fails 5 times in a row, the critical failure is first recorded durably and the Chrome processes using this archiver's `state/tiktok_profile` are terminated. The process then exits so PM2 can restart it. If another critical failure occurs before a successful poll, the app also shows a Windows critical-error message.
 
@@ -87,9 +86,7 @@ All persistent state lives under `state/` (project root when using `cargo run`, 
 - `saved_cookies.json`: TikTok cookies captured during login
 - `seen_videos.json`: per‑account (and `favorite`) lists of discovered videos and download status
 - `poll_health.json`: consecutive poll-failure tracking
-- `ytdlp_cookies.txt`: cookie jar passed to `yt-dlp` at download time
-- `yt-dlp.exe`: auto-downloaded downloader binary
-- `tiktok_profile/`: persistent Chrome user profile used for scraping
+- `tiktok_profile/`: persistent Chrome user profile used for discovery and downloads
 - `info.log`: routine operational events
 - `error.log`: recoverable failures (poll, download, discovery)
 - `criticalfail.log`: unrecoverable failures that stop the process
@@ -100,6 +97,6 @@ Logs append continuously and are never rotated automatically. Critical records a
 
 ### Troubleshooting
 - If you see messages about missing cookies or config, follow the printed instructions in the terminal and rerun `cargo run login` or fix `config.yaml`.
-- If `yt-dlp` fails, check `state/error.log` and verify your cookies are still valid (repeat the login flow if needed).
+- If a browser download fails, check `state/error.log`, run `cargo run dev` to watch the post load, and refresh the saved login with `cargo run login` if needed.
 - If polls keep failing, check `state/poll_health.json`, `state/error.log`, and `state/criticalfail.log` for the last error, fix the underlying issue, and restart.
 - For browser or login issues, try `cargo run dev` to watch what Chrome is doing, or `cargo run login` to refresh cookies.

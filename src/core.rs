@@ -8,12 +8,11 @@ use crate::{
         config::{load_config, Config},
         logger::{Log, LogLevel},
         poll_health::{
-            handle_poll_cycle_errors, is_tiktok_slow_down_error,
-            maybe_critical_fail_on_poll_error,
+            handle_poll_cycle_errors, is_tiktok_slow_down_error, maybe_critical_fail_on_poll_error,
         },
         video::load_all,
     },
-    download::download_pending,
+    download::download_pending_for_source,
 };
 use anyhow::Result;
 use rand::seq::SliceRandom;
@@ -106,7 +105,7 @@ async fn main_loop(usernames: Vec<String>, config: Config) -> Result<(), Vec<Str
             let t0 = Instant::now();
             Log::console("Favorites".to_string());
             Log::dev("[main_loop] favorites fetch starting (first work item)".to_string());
-            if let Err(e) = fetch_new_fav(&session, &mut seen) {
+            let favorites_ready = if let Err(e) = fetch_new_fav(&session, &mut seen) {
                 let detail = format!("favorites fetch failed: {:#}", e);
                 Log::error(detail.clone());
                 Log::console(format!("Favorites — failed: {e:#}"));
@@ -119,11 +118,22 @@ async fn main_loop(usernames: Vec<String>, config: Config) -> Result<(), Vec<Str
                     Log::console("Poll stopped — TikTok rate limit signal".to_string());
                     return Err(errors);
                 }
-            }
+                false
+            } else {
+                true
+            };
             Log::dev(format!(
                 "[main_loop] favorites fetch finished ({}ms)",
                 t0.elapsed().as_millis()
             ));
+            if favorites_ready {
+                Log::console("Downloading Favorites".to_string());
+                if let Err(e) = download_pending_for_source(&session, &mut seen, "favorite") {
+                    let detail = format!("favorites browser download failed: {e:#}");
+                    Log::error(detail.clone());
+                    errors.push(detail);
+                }
+            }
         } else {
             Log::dev("[main_loop] favorites fetch skipped (download_fav=false)".to_string());
         }
@@ -138,7 +148,9 @@ async fn main_loop(usernames: Vec<String>, config: Config) -> Result<(), Vec<Str
                     user_count,
                     username
                 ));
-                if let Err(e) = fetch_new_videos(username, &session, &mut seen).await {
+                let profile_ready = if let Err(e) =
+                    fetch_new_videos(username, &session, &mut seen).await
+                {
                     let detail = format!("@{username} fetch failed: {:#}", e);
                     Log::error(detail.clone());
                     Log::console(format!("@{username} — failed: {e:#}"));
@@ -152,7 +164,10 @@ async fn main_loop(usernames: Vec<String>, config: Config) -> Result<(), Vec<Str
                         ));
                         return Err(errors);
                     }
-                }
+                    false
+                } else {
+                    true
+                };
                 Log::dev(format!(
                     "[main_loop] user {}/{}: @{} — fetch finished ({}ms)",
                     index + 1,
@@ -160,6 +175,14 @@ async fn main_loop(usernames: Vec<String>, config: Config) -> Result<(), Vec<Str
                     username,
                     user_start.elapsed().as_millis()
                 ));
+                if profile_ready {
+                    Log::console(format!("Downloading @{username}"));
+                    if let Err(e) = download_pending_for_source(&session, &mut seen, username) {
+                        let detail = format!("@{username} browser download failed: {e:#}");
+                        Log::error(detail.clone());
+                        errors.push(detail);
+                    }
+                }
                 Log::dev(format!(
                     "[main_loop] user {}/{}: @{} — waiting 20s before next",
                     index + 1,
@@ -177,18 +200,6 @@ async fn main_loop(usernames: Vec<String>, config: Config) -> Result<(), Vec<Str
         );
     }
 
-    let t0 = Instant::now();
-    Log::console("Downloading".to_string());
-    Log::dev("[main_loop] download pending videos starting".to_string());
-    if let Err(e) = download_pending(&mut seen) {
-        let detail = format!("download pending failed: {:#}", e);
-        Log::error(detail.clone());
-        errors.push(detail);
-    }
-    Log::dev(format!(
-        "[main_loop] download pending finished ({}ms)",
-        t0.elapsed().as_millis()
-    ));
     Log::console("Done".to_string());
     Log::info(format!(
         "poll work finished: accounts={user_count} elapsed_ms={} errors={}",

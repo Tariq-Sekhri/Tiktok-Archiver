@@ -1,16 +1,16 @@
 //v1
+pub mod browser;
+mod core;
 mod db;
 mod discover;
 mod download;
-pub mod browser;
-mod core;
 
+use crate::core::default_loop;
 use crate::db::check_state;
-use crate::db::logger::{Log};
-use crate::discover::{ login};
-use std::{env, process};
+use crate::db::logger::Log;
+use crate::discover::login;
 use std::sync::OnceLock;
-use crate::core::{default_loop};
+use std::{env, process};
 
 //v1
 #[derive(Debug)]
@@ -50,24 +50,18 @@ fn print_how_to_use_and_exit(reason: &str) -> ! {
     eprintln!("  2) update config.yaml");
     eprintln!("     - Choose which accounts you want to track and optionally change download_dir.");
     eprintln!("  3) run");
-    eprintln!(
-        "     - Default mode: poll for new videos + download pending using your saved login."
-    );
+    eprintln!("     - Default mode: poll and download through the signed-in Chrome session.");
     eprintln!("  4) cargo run dev");
     eprintln!("     - Debug mode: run default loop but show browser windows.");
     eprintln!("  5) cargo run login");
     eprintln!("     - Explicitly run the login flow to switch accounts or refresh cookies.");
     Log::critical_fail(reason.to_string());
-
 }
-pub static DEV_MODE : OnceLock<bool>=OnceLock::new();
-
-
+pub static DEV_MODE: OnceLock<bool> = OnceLock::new();
 
 //v1
 #[tokio::main]
 async fn main() {
-
     let mode = parse_args();
     Log::console(format!("Tiktok-Archiver 1.1.0 | Run Mode:{:?}", mode));
     let _ = DEV_MODE.set(matches!(mode, RunMode::Dev));

@@ -1,179 +1,235 @@
-use anyhow::{anyhow, Result};
-use std::{collections::HashMap, fs, path::PathBuf, process::Command};
-#[cfg(windows)]
-use std::os::windows::process::CommandExt;
-use std::time::{Duration, Instant};
-use crate::browser::{load_cookie_params, write_ytdlp_cookie_jar};
-use crate::db::{
-    logger::Log,
-    resolve_executable_path,
-    video::{Video, VIDEO_EXT},
-};
-use crate::db::video::DownloadStatus::{Downloaded};
+use crate::browser::{BrowserSession, VideoCandidate};
+use crate::db::logger::Log;
 use crate::db::video::save_all;
+use crate::db::video::DownloadStatus::Downloaded;
+use crate::db::video::{Video, VIDEO_EXT};
+use anyhow::{anyhow, Context, Result};
+use reqwest::header::{ACCEPT, COOKIE, REFERER};
+use std::collections::HashMap;
+use std::fs;
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
-const VPN_YT_DLP_EXE: &str = "yt-dlp.exe";
-const DIRECT_YT_DLP_EXE: &str = "yt-dlp-direct.exe";
-const DIRECT_FALLBACK_DELAY: Duration = Duration::from_secs(15);
+const BETWEEN_VIDEO_DELAY: Duration = Duration::from_secs(12);
+const MEDIA_REQUEST_TIMEOUT: Duration = Duration::from_secs(3 * 60);
+const MIN_VIDEO_BYTES: u64 = 1024;
+const BROWSER_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
-fn download_videos(seen_vids: &mut HashMap<String, Vec<Video>>) -> Result<()> {
-    let queue: Vec<(String, usize)> = seen_vids
-        .iter()
-        .flat_map(|(user, vids)| {
-            vids.iter()
+pub fn download_pending_for_source(
+    session: &BrowserSession,
+    seen_vids: &mut HashMap<String, Vec<Video>>,
+    source_key: &str,
+) -> Result<()> {
+    propagate_hardlinks(seen_vids)?;
+    let queue: Vec<usize> = seen_vids
+        .get(source_key)
+        .map(|videos| {
+            videos
+                .iter()
                 .enumerate()
-                .filter(|(_, vid)| vid.is_pending())
-                .map(|(index, _)| (user.clone(), index))
-                .collect::<Vec<_>>()
+                .filter(|(_, video)| video.is_pending())
+                .map(|(index, _)| index)
+                .collect()
         })
-        .collect();
-    let len = queue.len();
-    for (index, (user, vid_index)) in queue.into_iter().enumerate() {
-        let t0 = Instant::now();
-        let snapshot = seen_vids.get(&user).unwrap()[vid_index].clone();
+        .unwrap_or_default();
+
+    if queue.is_empty() {
         Log::dev(format!(
-            "[download] {}/{}: video {} (@{}) starting",
-            index + 1,
-            len,
+            "[browser-download] {source_key}: no pending videos"
+        ));
+        return Ok(());
+    }
+
+    Log::console(format!(
+        "{} video(s) to download from {source_key}",
+        queue.len()
+    ));
+    for (queue_index, video_index) in queue.iter().copied().enumerate() {
+        let started = Instant::now();
+        let snapshot = seen_vids
+            .get(source_key)
+            .and_then(|videos| videos.get(video_index))
+            .cloned()
+            .ok_or_else(|| anyhow!("pending video disappeared from {source_key}"))?;
+        Log::dev(format!(
+            "[browser-download] {}/{}: video {} (@{}) starting",
+            queue_index + 1,
+            queue.len(),
             snapshot.id,
             snapshot.username
         ));
-        match download_video(&snapshot) {
+
+        match download_video_from_browser(session, &snapshot) {
             Ok(()) => {
-                let entry = &mut seen_vids.get_mut(&user).unwrap()[vid_index];
+                let entry =
+                    &mut seen_vids.get_mut(source_key).expect("source key exists")[video_index];
                 entry.download_status = Downloaded;
+                entry.source_available = true;
+                entry.browser_download_attempted = true;
                 entry.download_date = Some(chrono::Local::now().naive_local());
                 propagate_hardlinks_for_id(seen_vids, snapshot.id)?;
-                Log::dev(format!(
-                    "[download] {}/{}: video {} ok ({}ms)",
-                    index + 1,
-                    len,
+                Log::info(format!(
+                    "Video {} downloaded from authenticated browser session ({}ms)",
                     snapshot.id,
-                    t0.elapsed().as_millis()
+                    started.elapsed().as_millis()
                 ));
             }
-            Err(e) => {
-                seen_vids
-                    .get_mut(&user)
-                    .unwrap()[vid_index]
-                    .download_failed(&e);
+            Err(error) => {
+                seen_vids.get_mut(source_key).expect("source key exists")[video_index]
+                    .download_failed(&error);
                 Log::error(format!(
-                    "download {} failed (with and without cookies): {:#}",
-                    snapshot.id, e
-                ));
-                Log::console(format!(
-                    "Video {} — download failed, will retry next cycle",
+                    "browser download {} failed: {error:#}",
                     snapshot.id
                 ));
-                Log::dev(format!(
-                    "[download] {}/{}: video {} failed ({}ms): {}",
-                    index + 1,
-                    len,
-                    snapshot.id,
-                    t0.elapsed().as_millis(),
-                    e
+                Log::console(format!(
+                    "Video {} — browser download failed; it will retry next cycle",
+                    snapshot.id
                 ));
             }
+        }
+
+        save_all(seen_vids).context("save database after browser download attempt")?;
+        if queue_index + 1 < queue.len() {
+            Log::dev(format!(
+                "[browser-download] waiting {}s before the next video",
+                BETWEEN_VIDEO_DELAY.as_secs()
+            ));
+            std::thread::sleep(BETWEEN_VIDEO_DELAY);
         }
     }
     Ok(())
 }
 
-pub fn download_pending(seen_vids: &mut HashMap<String, Vec<Video>>) -> Result<()> {
-    propagate_hardlinks(seen_vids)?;
-    let pending_count: usize = seen_vids
-        .values()
-        .flat_map(|vids| vids.iter())
-        .filter(|vid| vid.is_pending())
-        .count();
-    if pending_count == 0 {
-        Log::dev("[download] no pending videos".to_string());
+fn download_video_from_browser(session: &BrowserSession, video: &Video) -> Result<()> {
+    let target = video.file_path()?;
+    Log::dev(format!(
+        "[browser-download] video {} target={} favorite={}",
+        video.id,
+        target.display(),
+        video.is_fav
+    ));
+    if target.is_file() {
+        Log::info(format!("Video {} already on disk", video.id));
         return Ok(());
     }
-    Log::console(format!("{} video(s) to download", pending_count));
-    Log::dev(format!("[download] {} pending video(s)", pending_count));
-    download_videos(seen_vids)?;
-    Log::dev("[download] saving database after downloads".to_string());
-    save_all(seen_vids)?;
-    Log::dev("[download] database saved".to_string());
-    Ok(())
-}
-
-pub fn download_video(vid: &Video) -> Result<()> {
-    let file_path = vid.file_path()?;
-    Log::dev(format!("is_fav: {} Path: {:?}", vid.is_fav, file_path));
-
-    if file_path.exists() {
-        Log::info(format!("Video {} already on disk", vid.id));
-        return Ok(());
+    if let Some(existing) = existing_video_path(video)? {
+        return link_video_to(existing, target, video.id);
     }
-    if let Some(existing_path) = existing_video_path(vid)? {
-        link_video_to(existing_path, file_path, vid.id)?;
-        return Ok(());
-    }
-    Log::dev(format!("[download] video {}: running VPN yt-dlp", vid.id));
-    if let Some(parent) = file_path.parent() {
+    if let Some(parent) = target.parent() {
         fs::create_dir_all(parent)?;
     }
-    let vpn_ytdlp = resolve_executable_path(VPN_YT_DLP_EXE);
-    if let Err(vpn_error) = download_with_executable(vid, &vpn_ytdlp, "VPN") {
-        Log::info(format!(
-            "Video {}: VPN yt-dlp failed with and without cookies; waiting {} seconds before direct-network fallback",
-            vid.id,
-            DIRECT_FALLBACK_DELAY.as_secs()
-        ));
-        std::thread::sleep(DIRECT_FALLBACK_DELAY);
 
-        let direct_ytdlp = resolve_executable_path(DIRECT_YT_DLP_EXE);
-        if !direct_ytdlp.is_file() {
-            return Err(anyhow!(
-                "VPN yt-dlp failed: {vpn_error:#}\nDirect-network yt-dlp is missing: {}. Keep this executable outside the VPN split-tunnel list.",
-                direct_ytdlp.display()
-            ));
+    let candidates = session.video_candidates(&video.url, video.id)?;
+    let cookies = browser_cookie_header(session)?;
+    let mut failures = Vec::new();
+    for (index, candidate) in candidates.iter().enumerate() {
+        Log::dev(format!(
+            "[browser-download] video {}: trying candidate {}/{} source={} mime={}",
+            video.id,
+            index + 1,
+            candidates.len(),
+            candidate.source,
+            candidate.mime_type
+        ));
+        match save_candidate(candidate, &video.url, &cookies, &target) {
+            Ok(bytes) => {
+                Log::dev(format!(
+                    "[browser-download] video {}: candidate {} saved {} bytes",
+                    video.id,
+                    index + 1,
+                    bytes
+                ));
+                return Ok(());
+            }
+            Err(error) => failures.push(format!(
+                "candidate {} ({}, {}): {error:#}",
+                index + 1,
+                candidate.source,
+                candidate.mime_type
+            )),
         }
-        return download_with_executable(vid, &direct_ytdlp, "direct network").map_err(|direct_error| {
-            anyhow!(
-                "VPN yt-dlp failed: {vpn_error:#}\nDirect-network yt-dlp failed: {direct_error:#}"
-            )
-        });
+    }
+
+    Err(anyhow!(
+        "all {} browser media candidates failed:\n{}",
+        candidates.len(),
+        failures.join("\n")
+    ))
+}
+
+fn browser_cookie_header(session: &BrowserSession) -> Result<String> {
+    let cookies = session
+        .tab()?
+        .get_cookies()
+        .context("read browser cookies")?;
+    Ok(cookies
+        .into_iter()
+        .filter(|cookie| cookie.domain.contains("tiktok.com"))
+        .map(|cookie| format!("{}={}", cookie.name, cookie.value))
+        .collect::<Vec<_>>()
+        .join("; "))
+}
+
+fn save_candidate(
+    candidate: &VideoCandidate,
+    referer: &str,
+    cookies: &str,
+    target: &Path,
+) -> Result<u64> {
+    let client = reqwest::blocking::Client::builder()
+        .timeout(MEDIA_REQUEST_TIMEOUT)
+        .user_agent(BROWSER_USER_AGENT)
+        .redirect(reqwest::redirect::Policy::limited(10))
+        .build()?;
+    let mut request = client
+        .get(&candidate.url)
+        .header(ACCEPT, "video/mp4,video/*;q=0.9,*/*;q=0.5")
+        .header(REFERER, referer);
+    if !cookies.is_empty() {
+        request = request.header(COOKIE, cookies);
+    }
+    let mut response = request.send().context("request browser media URL")?;
+    if !response.status().is_success() {
+        return Err(anyhow!("media server returned HTTP {}", response.status()));
+    }
+
+    let part_path = target.with_extension(format!("{VIDEO_EXT}.part"));
+    if part_path.exists() {
+        fs::remove_file(&part_path).context("remove stale partial video")?;
+    }
+    let write_result = (|| -> Result<u64> {
+        let mut file = fs::File::create(&part_path).context("create partial video")?;
+        let bytes = std::io::copy(&mut response, &mut file).context("stream browser media")?;
+        file.flush()?;
+        file.sync_all()?;
+        validate_mp4(&part_path, bytes)?;
+        fs::rename(&part_path, target).context("publish completed browser video")?;
+        Ok(bytes)
+    })();
+    if write_result.is_err() {
+        let _ = fs::remove_file(&part_path);
+    }
+    write_result
+}
+
+fn validate_mp4(path: &Path, bytes: u64) -> Result<()> {
+    if bytes < MIN_VIDEO_BYTES {
+        return Err(anyhow!(
+            "downloaded response is only {bytes} bytes, expected a video"
+        ));
+    }
+    let mut file = fs::File::open(path)?;
+    let mut header = [0u8; 64];
+    let read = file.read(&mut header)?;
+    if !looks_like_mp4(&header[..read]) {
+        return Err(anyhow!("downloaded response is not an MP4 container"));
     }
     Ok(())
 }
 
-fn download_with_executable(vid: &Video, ytdlp_path: &PathBuf, route: &str) -> Result<()> {
-    let has_cookies = !load_cookie_params()?.is_empty();
-    let cookies_error = if has_cookies {
-        Log::dev(format!(
-            "[download] video {}: {route} yt-dlp with cookies",
-            vid.id
-        ));
-        match yt_dlp(vid, ytdlp_path, true, route) {
-            Ok(()) => return Ok(()),
-            Err(e) => {
-                Log::dev(format!(
-                    "[download] video {}: {route} cookies attempt failed: {e:#}",
-                    vid.id
-                ));
-                e.to_string()
-            }
-        }
-    } else {
-        "no saved cookies available".to_string()
-    };
-
-    Log::info(format!(
-        "Video {}: retrying {route} yt-dlp without cookies",
-        vid.id
-    ));
-    Log::dev(format!(
-        "[download] video {}: {route} yt-dlp without cookies",
-        vid.id
-    ));
-    yt_dlp(vid, ytdlp_path, false, route).map_err(|without_cookies_error| {
-        anyhow!(
-            "{route} yt-dlp failed with cookies: {cookies_error}\n{route} yt-dlp failed without cookies: {without_cookies_error:#}"
-        )
-    })
+fn looks_like_mp4(header: &[u8]) -> bool {
+    header.windows(4).take(32).any(|window| window == b"ftyp")
 }
 
 fn link_video_to(source: PathBuf, target: PathBuf, id: i64) -> Result<()> {
@@ -191,6 +247,9 @@ fn link_video_to(source: PathBuf, target: PathBuf, id: i64) -> Result<()> {
 
 fn find_existing_file_for_id(id: i64) -> Result<Option<PathBuf>> {
     let download_root = PathBuf::from(crate::db::config::load_config()?.download_dir);
+    if !download_root.is_dir() {
+        return Ok(None);
+    }
     let file_name = format!("{id}.{VIDEO_EXT}");
     for entry in fs::read_dir(download_root)? {
         let path = entry?.path();
@@ -205,15 +264,20 @@ fn find_existing_file_for_id(id: i64) -> Result<Option<PathBuf>> {
     Ok(None)
 }
 
-fn existing_video_path(vid: &Video) -> Result<Option<PathBuf>> {
-    let target = vid.file_path()?;
-    Ok(find_existing_file_for_id(vid.id)?.filter(|path| *path != target))
+fn existing_video_path(video: &Video) -> Result<Option<PathBuf>> {
+    let target = video.file_path()?;
+    Ok(find_existing_file_for_id(video.id)?.filter(|path| *path != target))
 }
 
 fn propagate_hardlinks(seen_vids: &mut HashMap<String, Vec<Video>>) -> Result<()> {
     let ids: Vec<i64> = seen_vids
         .values()
-        .flat_map(|vids| vids.iter().filter(|vid| vid.is_pending()).map(|vid| vid.id))
+        .flat_map(|videos| {
+            videos
+                .iter()
+                .filter(|video| video.is_pending())
+                .map(|video| video.id)
+        })
         .collect::<std::collections::HashSet<_>>()
         .into_iter()
         .collect();
@@ -227,91 +291,43 @@ fn propagate_hardlinks_for_id(seen_vids: &mut HashMap<String, Vec<Video>>, id: i
     let Some(source) = find_existing_file_for_id(id)? else {
         return Ok(());
     };
-    for vids in seen_vids.values_mut() {
-        for vid in vids.iter_mut() {
-            if vid.id != id {
+    for videos in seen_vids.values_mut() {
+        for video in videos.iter_mut() {
+            if video.id != id {
                 continue;
             }
-            let target = vid.file_path()?;
+            let target = video.file_path()?;
             if target.exists() {
-                if vid.is_pending() {
-                    vid.download_status = Downloaded;
-                    vid.download_date = Some(chrono::Local::now().naive_local());
+                if video.is_pending() {
+                    video.download_status = Downloaded;
+                    video.source_available = true;
+                    video.browser_download_attempted = true;
+                    video.download_date = Some(chrono::Local::now().naive_local());
                 }
                 continue;
             }
-            if !vid.is_pending() {
+            if !video.is_pending() {
                 continue;
             }
             link_video_to(source.clone(), target, id)?;
-            vid.download_status = Downloaded;
-            vid.download_date = Some(chrono::Local::now().naive_local());
+            video.download_status = Downloaded;
+            video.source_available = true;
+            video.browser_download_attempted = true;
+            video.download_date = Some(chrono::Local::now().naive_local());
         }
     }
     Ok(())
 }
 
-fn yt_dlp(vid: &Video, ytdlp_path: &PathBuf, use_cookies: bool, route: &str) -> Result<()> {
-    let mut cmd = Command::new(ytdlp_path);
-    cmd.arg("-o")
-        .arg(vid.file_path()?.to_str().unwrap_or(""))
-        .arg("--merge-output-format")
-        .arg("mp4")
-        .arg("--extractor-retries")
-        .arg("5")
-        .arg("--retry-sleep")
-        .arg("extractor:exp=1:8")
-        .arg("--sleep-requests")
-        .arg("1")
-        .arg("--no-warnings");
-    if use_cookies {
-        let cookie_params = load_cookie_params()?;
-        if !cookie_params.is_empty() {
-            let jar = write_ytdlp_cookie_jar(&cookie_params)?;
-            cmd.arg("--cookies").arg(jar);
-        }
-    }
-    cmd.arg(&vid.url);
-    #[cfg(windows)]
-    cmd.creation_flags(0x08000000);
-
-    let output = cmd
-        .output()
-        .map_err(|e| anyhow!(format!("Failed to execute yt-dlp: {}", e)))?;
-
-    if output.status.success() {
-        let via = if use_cookies { "cookies" } else { "no cookies" };
-        Log::info(format!("Video {} downloaded ({route}, {via})", vid.id));
-        Ok(())
-    } else {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-
-        Err(anyhow!(format!("yt-dlp: {}", stderr.trim())))
-    }
-}
-
 #[cfg(test)]
-mod test_download {
+mod tests {
     use super::*;
+
     #[test]
-    fn test_yt_download() {
-        let username = "example_creator".to_string();
-        let id = 7000000000000000001;
-        let video = Video::new(
-            format!("https://www.tiktok.com/@{}/video/{}", username, id),
-            id,
-            username,
-        );
-        assert_eq!(
-            yt_dlp(
-                &video,
-                &resolve_executable_path(VPN_YT_DLP_EXE),
-                false,
-                "test"
-            )
-            .is_ok(),
-            true
-        );
-        assert_eq!(video.file_path().unwrap().exists(), true);
+    fn recognizes_mp4_file_type_box() {
+        let header = [0, 0, 0, 24, b'f', b't', b'y', b'p', b'i', b's', b'o', b'm'];
+        assert!(looks_like_mp4(&header));
+        assert!(!looks_like_mp4(b"<!doctype html>"));
     }
+
 }

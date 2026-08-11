@@ -1,12 +1,15 @@
-
-use std::{collections::{HashMap, HashSet}, fs, path::PathBuf, };
-use anyhow::{Context, Result, Error};
+use crate::db::config::load_config;
+use crate::db::critical_alert::alert_download_unavailable;
+use crate::db::logger::Log;
+use crate::db::{atomic_write_text, ensure_file, state_dir};
+use anyhow::{Context, Error, Result};
 use chrono::{NaiveDate, NaiveDateTime};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
-use crate::db::{atomic_write_text, ensure_file, state_dir};
-use crate::db::config::load_config;
-use crate::db::logger::Log;
-use crate::db::critical_alert::alert_download_unavailable;
+use std::{
+    collections::{HashMap, HashSet},
+    fs,
+    path::PathBuf,
+};
 
 #[derive(Serialize, Deserialize, Debug, PartialEq, Clone, Copy)]
 pub enum DownloadStatus {
@@ -14,13 +17,24 @@ pub enum DownloadStatus {
     NotDownloaded,
     DownloadFailed(u8),
 }
-pub fn serialize_download_date<S>(opt: &Option<NaiveDateTime>, s: S, ) -> std::result::Result<S::Ok, S::Error> where S: Serializer,{
+pub fn serialize_download_date<S>(
+    opt: &Option<NaiveDateTime>,
+    s: S,
+) -> std::result::Result<S::Ok, S::Error>
+where
+    S: Serializer,
+{
     match opt {
         Some(dt) => s.serialize_str(&dt.format("%Y-%m-%d %I:%M:%S %p").to_string()),
         None => s.serialize_none(),
     }
 }
-pub fn deserialize_download_date<'de, D>(    d: D,) -> std::result::Result<Option<NaiveDateTime>, D::Error>where    D: Deserializer<'de>, {
+pub fn deserialize_download_date<'de, D>(
+    d: D,
+) -> std::result::Result<Option<NaiveDateTime>, D::Error>
+where
+    D: Deserializer<'de>,
+{
     let opt: Option<String> = Option::deserialize(d)?;
     match opt {
         None => Ok(None),
@@ -48,7 +62,6 @@ pub fn deserialize_download_date<'de, D>(    d: D,) -> std::result::Result<Optio
 pub const VIDEO_EXT: &str = "mp4";
 const MAX_DOWNLOAD_FAILURES: u8 = 2;
 
-
 #[derive(Serialize, Deserialize, Debug, PartialEq, Clone)]
 pub struct Video {
     pub url: String,
@@ -59,6 +72,8 @@ pub struct Video {
     pub download_status: DownloadStatus,
     #[serde(default = "default_source_available")]
     pub source_available: bool,
+    #[serde(default)]
+    pub browser_download_attempted: bool,
     #[serde(
         serialize_with = "serialize_download_date",
         deserialize_with = "deserialize_download_date"
@@ -78,10 +93,9 @@ impl Video {
             is_fav: false,
             download_status: DownloadStatus::NotDownloaded,
             source_available: true,
+            browser_download_attempted: false,
             download_date: None,
-
         }
-
     }
     pub fn is_pending(&self) -> bool {
         if !self.source_available {
@@ -94,16 +108,15 @@ impl Video {
         }
     }
 
-    pub fn file_path(&self)->Result<PathBuf>{
-        let folder = if self.is_fav {
-            "favs"
-        } else {
-            &self.username
-        };
+    pub fn file_path(&self) -> Result<PathBuf> {
+        let folder = if self.is_fav { "favs" } else { &self.username };
 
-        Ok(PathBuf::from(load_config()?.download_dir).join(folder).join(format!("{}.{}", self.id, VIDEO_EXT )))
+        Ok(PathBuf::from(load_config()?.download_dir)
+            .join(folder)
+            .join(format!("{}.{}", self.id, VIDEO_EXT)))
     }
     pub fn download_failed(&mut self, e: &Error) {
+        self.browser_download_attempted = true;
         self.download_status = match self.download_status {
             DownloadStatus::Downloaded => {
                 Log::critical_fail("download failed on a video already download??".to_string())
@@ -115,7 +128,7 @@ impl Video {
             if n >= MAX_DOWNLOAD_FAILURES {
                 self.source_available = false;
                 let message = format!(
-                    "Video {} from @{} failed to download {} times and has been paused.\n\nLast yt-dlp error:\n{:#}\n\nSee state/error.log. Re-enable it after fixing the source/session issue.",
+                    "Video {} from @{} failed to download {} times and has been paused.\n\nLast browser download error:\n{:#}\n\nSee state/error.log. Re-enable it after fixing the source/session issue.",
                     self.id, self.username, n, e
                 );
                 Log::error(message.clone());
@@ -125,18 +138,40 @@ impl Video {
     }
 }
 
-
 pub fn videos_file() -> Result<PathBuf> {
     let path = state_dir().join("seen_videos.json");
     ensure_file(&path, "{}\n")?;
     Ok(path)
 }
 
-
 pub fn load_all() -> Result<HashMap<String, Vec<Video>>> {
     let path = videos_file()?;
     let file = fs::File::open(path)?;
-    serde_json::from_reader(file).context("Error loading videos")
+    let mut videos: HashMap<String, Vec<Video>> =
+        serde_json::from_reader(file).context("Error loading videos")?;
+    let migrated = reenable_legacy_browser_retries(&mut videos);
+    if migrated > 0 {
+        Log::info(format!(
+            "Re-enabled {migrated} legacy downloader failure(s) for one browser-download attempt"
+        ));
+        save_all(&videos)?;
+    }
+    Ok(videos)
+}
+
+fn reenable_legacy_browser_retries(videos: &mut HashMap<String, Vec<Video>>) -> usize {
+    let mut migrated = 0usize;
+    for video in videos.values_mut().flat_map(|videos| videos.iter_mut()) {
+        if !video.browser_download_attempted
+            && !video.source_available
+            && matches!(video.download_status, DownloadStatus::DownloadFailed(_))
+        {
+            video.source_available = true;
+            video.download_status = DownloadStatus::DownloadFailed(1);
+            migrated += 1;
+        }
+    }
+    migrated
 }
 
 pub fn save_all(map: &HashMap<String, Vec<Video>>) -> Result<()> {
@@ -150,7 +185,11 @@ pub fn save_all(map: &HashMap<String, Vec<Video>>) -> Result<()> {
     Ok(())
 }
 
-pub fn append_videos(map: &mut HashMap<String, Vec<Video>>,username: &str,vids:&[Video]) -> usize {
+pub fn append_videos(
+    map: &mut HashMap<String, Vec<Video>>,
+    username: &str,
+    vids: &[Video],
+) -> usize {
     let user_vids = map.entry(username.to_string()).or_default();
     let mut existing_ids: HashSet<i64> = user_vids.iter().map(|v| v.id).collect();
     let mut added = 0;
@@ -161,4 +200,37 @@ pub fn append_videos(map: &mut HashMap<String, Vec<Video>>,username: &str,vids:&
         }
     }
     added
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legacy_unavailable_video_gets_one_browser_retry() {
+        let mut video = Video::new(
+            "https://www.tiktok.com/@person/video/123".to_string(),
+            123,
+            "person".to_string(),
+        );
+        video.download_status = DownloadStatus::DownloadFailed(5);
+        video.source_available = false;
+        let mut videos = HashMap::from([("person".to_string(), vec![video])]);
+
+        assert_eq!(reenable_legacy_browser_retries(&mut videos), 1);
+        let migrated = &videos["person"][0];
+        assert_eq!(migrated.download_status, DownloadStatus::DownloadFailed(1));
+        assert!(migrated.source_available);
+
+        let attempted = {
+            let video = &mut videos.get_mut("person").unwrap()[0];
+            video.browser_download_attempted = true;
+            video.download_status = DownloadStatus::DownloadFailed(2);
+            video.source_available = false;
+            video.clone()
+        };
+        assert!(attempted.browser_download_attempted);
+        assert!(!attempted.source_available);
+        assert_eq!(reenable_legacy_browser_retries(&mut videos), 0);
+    }
 }

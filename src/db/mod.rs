@@ -93,7 +93,7 @@ pub async fn check_state(mode: &RunMode) {
         RunMode::Login => {
             log_auth_storage_status();
         }
-        RunMode::Default | RunMode::Dev => {
+        RunMode::Default | RunMode::Dev | RunMode::Retry(_) => {
             log_auth_storage_status();
             if !cookies_have_any(&cookies_path) {
                 println!("No TikTok login detected, starting login flow.");

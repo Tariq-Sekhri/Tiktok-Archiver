@@ -22,36 +22,68 @@ pub fn download_pending_for_source(
     source_key: &str,
 ) -> Result<()> {
     propagate_hardlinks(seen_vids)?;
-    let queue: Vec<usize> = seen_vids
+    let queue: Vec<(String, usize)> = seen_vids
         .get(source_key)
         .map(|videos| {
             videos
                 .iter()
                 .enumerate()
                 .filter(|(_, video)| video.is_pending())
-                .map(|(index, _)| index)
+                .map(|(index, _)| (source_key.to_string(), index))
                 .collect()
         })
         .unwrap_or_default();
 
+    run_download_queue(session, seen_vids, queue, source_key)
+}
+
+pub fn download_selected(
+    session: &BrowserSession,
+    seen_vids: &mut HashMap<String, Vec<Video>>,
+    ids: &[i64],
+) -> Result<()> {
+    propagate_hardlinks(seen_vids)?;
+    let mut queue = Vec::new();
+    for id in ids {
+        let found = seen_vids.iter().find_map(|(source, videos)| {
+            videos
+                .iter()
+                .position(|video| video.id == *id)
+                .map(|index| (source.clone(), index))
+        });
+        match found {
+            Some(item) => queue.push(item),
+            None => Log::error(format!(
+                "targeted browser retry: video {id} was not found in seen_videos.json"
+            )),
+        }
+    }
+    run_download_queue(session, seen_vids, queue, "targeted retry")
+}
+
+fn run_download_queue(
+    session: &BrowserSession,
+    seen_vids: &mut HashMap<String, Vec<Video>>,
+    queue: Vec<(String, usize)>,
+    label: &str,
+) -> Result<()> {
+
     if queue.is_empty() {
-        Log::dev(format!(
-            "[browser-download] {source_key}: no pending videos"
-        ));
+        Log::dev(format!("[browser-download] {label}: no videos queued"));
         return Ok(());
     }
 
     Log::console(format!(
-        "{} video(s) to download from {source_key}",
+        "{} video(s) to download from {label}",
         queue.len()
     ));
-    for (queue_index, video_index) in queue.iter().copied().enumerate() {
+    for (queue_index, (source_key, video_index)) in queue.iter().enumerate() {
         let started = Instant::now();
         let snapshot = seen_vids
             .get(source_key)
-            .and_then(|videos| videos.get(video_index))
+            .and_then(|videos| videos.get(*video_index))
             .cloned()
-            .ok_or_else(|| anyhow!("pending video disappeared from {source_key}"))?;
+            .ok_or_else(|| anyhow!("queued video disappeared from {source_key}"))?;
         Log::dev(format!(
             "[browser-download] {}/{}: video {} (@{}) starting",
             queue_index + 1,
@@ -63,7 +95,7 @@ pub fn download_pending_for_source(
         match download_video_from_browser(session, &snapshot) {
             Ok(()) => {
                 let entry =
-                    &mut seen_vids.get_mut(source_key).expect("source key exists")[video_index];
+                    &mut seen_vids.get_mut(source_key).expect("source key exists")[*video_index];
                 entry.download_status = Downloaded;
                 entry.source_available = true;
                 entry.browser_download_attempted = true;
@@ -76,7 +108,7 @@ pub fn download_pending_for_source(
                 ));
             }
             Err(error) => {
-                seen_vids.get_mut(source_key).expect("source key exists")[video_index]
+                seen_vids.get_mut(source_key).expect("source key exists")[*video_index]
                     .download_failed(&error);
                 Log::error(format!(
                     "browser download {} failed: {error:#}",

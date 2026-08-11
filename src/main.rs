@@ -5,7 +5,7 @@ mod db;
 mod discover;
 mod download;
 
-use crate::core::default_loop;
+use crate::core::{default_loop, retry_videos};
 use crate::db::check_state;
 use crate::db::logger::Log;
 use crate::discover::login;
@@ -18,6 +18,7 @@ pub enum RunMode {
     Login,
     Default,
     Dev,
+    Retry(Vec<i64>),
 }
 //v1
 fn print_usage_and_exit() -> ! {
@@ -26,6 +27,7 @@ fn print_usage_and_exit() -> ! {
         "  login   = explicitly run login flow (for switching accounts or refreshing cookies)"
     );
     eprintln!("  dev     = default mode with visible browser and verbose console tracing");
+    eprintln!("  retry <video_id>... = retry exact videos once through the visible browser");
     process::exit(1);
 }
 //v1
@@ -35,6 +37,17 @@ fn parse_args() -> RunMode {
         match arg.as_str() {
             "login" => RunMode::Login,
             "dev" => RunMode::Dev,
+            "retry" => {
+                let ids = args
+                    .iter()
+                    .skip(2)
+                    .map(|value| value.parse::<i64>().unwrap_or_else(|_| print_usage_and_exit()))
+                    .collect::<Vec<_>>();
+                if ids.is_empty() {
+                    print_usage_and_exit();
+                }
+                RunMode::Retry(ids)
+            }
             _ => print_usage_and_exit(),
         }
     } else {
@@ -64,7 +77,7 @@ pub static DEV_MODE: OnceLock<bool> = OnceLock::new();
 async fn main() {
     let mode = parse_args();
     Log::console(format!("Tiktok-Archiver 1.1.0 | Run Mode:{:?}", mode));
-    let _ = DEV_MODE.set(matches!(mode, RunMode::Dev));
+    let _ = DEV_MODE.set(matches!(mode, RunMode::Dev | RunMode::Retry(_)));
     check_state(&mode).await;
     match mode {
         RunMode::Login => login().await.unwrap_or_else(|e| {
@@ -72,5 +85,8 @@ async fn main() {
             Log::critical_fail(msg.clone());
         }),
         RunMode::Default | RunMode::Dev => default_loop().await,
+        RunMode::Retry(ids) => retry_videos(&ids).unwrap_or_else(|e| {
+            Log::critical_fail(format!("Targeted browser retry failed: {e:#}"));
+        }),
     }
 }

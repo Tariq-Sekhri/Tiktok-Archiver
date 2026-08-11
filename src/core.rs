@@ -12,7 +12,7 @@ use crate::{
         },
         video::load_all,
     },
-    download::download_pending_for_source,
+    download::{download_pending_for_source, download_selected},
 };
 use anyhow::Result;
 use rand::seq::SliceRandom;
@@ -286,4 +286,11 @@ pub async fn default_loop() {
         Log::dev_timing("poll_cycle", cycle_start);
         timeout(5 * 60, LogLevel::Console).await;
     }
+}
+
+pub fn retry_videos(ids: &[i64]) -> Result<()> {
+    let mut seen = load_all()?;
+    Log::console(format!("Targeted browser retry: {} video(s)", ids.len()));
+    let session = launch_browser_with_cookies("https://www.tiktok.com", false)?;
+    download_selected(&session, &mut seen, ids)
 }

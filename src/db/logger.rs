@@ -2,42 +2,14 @@ use chrono::NaiveDateTime;
 use std::cmp::PartialEq;
 use std::fmt;
 use std::fs::{self, OpenOptions};
-use std::io::{self, IsTerminal, Write};
+use std::io::Write;
 use std::path::PathBuf;
 use std::process;
 use std::sync::{Mutex, OnceLock};
-use std::time::Duration;
 
 use crate::db::critical_alert::alert_critical_failure;
 use crate::db::state_dir;
 use crate::DEV_MODE;
-
-fn attention_ack_path() -> PathBuf {
-    state_dir().join("attention_ack")
-}
-
-fn wait_for_attention_ack() {
-    let ack_path = attention_ack_path();
-    let _ = fs::remove_file(&ack_path);
-    if io::stdin().is_terminal() {
-        Log::console(
-            "Fix the issue above, then press Enter to resume polling.".to_string(),
-        );
-        let mut buf = String::new();
-        let _ = io::stdin().read_line(&mut buf);
-        return;
-    }
-    Log::info(
-        "Polling paused in background. Fix the issue, then create an empty state/attention_ack file or restart the archiver to resume.".to_string(),
-    );
-    loop {
-        if ack_path.is_file() {
-            let _ = fs::remove_file(&ack_path);
-            return;
-        }
-        std::thread::sleep(Duration::from_secs(30));
-    }
-}
 
 static LOG_WRITE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 
@@ -93,8 +65,7 @@ impl Log {
     pub fn pause_for_user_attention(message: String) {
         Self::write_durable(message.clone(), LogLevel::CriticalFail);
         alert_critical_failure(&message);
-        wait_for_attention_ack();
-        Self::info("Resuming polling after user acknowledgment.".to_string());
+        Self::info("Resuming polling after the critical alert was acknowledged.".to_string());
     }
 
     pub fn dev(message: String) {

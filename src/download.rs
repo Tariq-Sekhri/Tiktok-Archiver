@@ -2,7 +2,7 @@ use anyhow::{anyhow, Result};
 use std::{collections::HashMap, fs, path::PathBuf, process::Command};
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use crate::browser::{load_cookie_params, write_ytdlp_cookie_jar};
 use crate::db::{
     logger::Log,
@@ -11,6 +11,10 @@ use crate::db::{
 };
 use crate::db::video::DownloadStatus::{Downloaded};
 use crate::db::video::save_all;
+
+const VPN_YT_DLP_EXE: &str = "yt-dlp.exe";
+const DIRECT_YT_DLP_EXE: &str = "yt-dlp-direct.exe";
+const DIRECT_FALLBACK_DELAY: Duration = Duration::from_secs(15);
 
 fn download_videos(seen_vids: &mut HashMap<String, Vec<Video>>) -> Result<()> {
     let queue: Vec<(String, usize)> = seen_vids
@@ -107,29 +111,69 @@ pub fn download_video(vid: &Video) -> Result<()> {
         link_video_to(existing_path, file_path, vid.id)?;
         return Ok(());
     }
-    Log::dev(format!("[download] video {}: running yt-dlp", vid.id));
+    Log::dev(format!("[download] video {}: running VPN yt-dlp", vid.id));
     if let Some(parent) = file_path.parent() {
         fs::create_dir_all(parent)?;
     }
+    let vpn_ytdlp = resolve_executable_path(VPN_YT_DLP_EXE);
+    if let Err(vpn_error) = download_with_executable(vid, &vpn_ytdlp, "VPN") {
+        Log::info(format!(
+            "Video {}: VPN yt-dlp failed with and without cookies; waiting {} seconds before direct-network fallback",
+            vid.id,
+            DIRECT_FALLBACK_DELAY.as_secs()
+        ));
+        std::thread::sleep(DIRECT_FALLBACK_DELAY);
+
+        let direct_ytdlp = resolve_executable_path(DIRECT_YT_DLP_EXE);
+        if !direct_ytdlp.is_file() {
+            return Err(anyhow!(
+                "VPN yt-dlp failed: {vpn_error:#}\nDirect-network yt-dlp is missing: {}. Keep this executable outside the VPN split-tunnel list.",
+                direct_ytdlp.display()
+            ));
+        }
+        return download_with_executable(vid, &direct_ytdlp, "direct network").map_err(|direct_error| {
+            anyhow!(
+                "VPN yt-dlp failed: {vpn_error:#}\nDirect-network yt-dlp failed: {direct_error:#}"
+            )
+        });
+    }
+    Ok(())
+}
+
+fn download_with_executable(vid: &Video, ytdlp_path: &PathBuf, route: &str) -> Result<()> {
     let has_cookies = !load_cookie_params()?.is_empty();
-    if has_cookies {
-        Log::dev(format!("[download] video {}: yt-dlp with cookies", vid.id));
-        match yt_dlp(vid, true) {
+    let cookies_error = if has_cookies {
+        Log::dev(format!(
+            "[download] video {}: {route} yt-dlp with cookies",
+            vid.id
+        ));
+        match yt_dlp(vid, ytdlp_path, true, route) {
             Ok(()) => return Ok(()),
             Err(e) => {
                 Log::dev(format!(
-                    "[download] video {}: cookies attempt failed: {:#}",
-                    vid.id, e
-                ));
-                Log::info(format!(
-                    "Video {}: retrying download without cookies",
+                    "[download] video {}: {route} cookies attempt failed: {e:#}",
                     vid.id
                 ));
+                e.to_string()
             }
         }
-    }
-    Log::dev(format!("[download] video {}: yt-dlp without cookies", vid.id));
-    yt_dlp(vid, false)
+    } else {
+        "no saved cookies available".to_string()
+    };
+
+    Log::info(format!(
+        "Video {}: retrying {route} yt-dlp without cookies",
+        vid.id
+    ));
+    Log::dev(format!(
+        "[download] video {}: {route} yt-dlp without cookies",
+        vid.id
+    ));
+    yt_dlp(vid, ytdlp_path, false, route).map_err(|without_cookies_error| {
+        anyhow!(
+            "{route} yt-dlp failed with cookies: {cookies_error}\n{route} yt-dlp failed without cookies: {without_cookies_error:#}"
+        )
+    })
 }
 
 fn link_video_to(source: PathBuf, target: PathBuf, id: i64) -> Result<()> {
@@ -207,9 +251,8 @@ fn propagate_hardlinks_for_id(seen_vids: &mut HashMap<String, Vec<Video>>, id: i
     Ok(())
 }
 
-fn yt_dlp(vid: &Video, use_cookies: bool) -> Result<()> {
-    let ytdlp_path = resolve_executable_path("yt-dlp.exe");
-    let mut cmd = Command::new(&ytdlp_path);
+fn yt_dlp(vid: &Video, ytdlp_path: &PathBuf, use_cookies: bool, route: &str) -> Result<()> {
+    let mut cmd = Command::new(ytdlp_path);
     cmd.arg("-o")
         .arg(vid.file_path()?.to_str().unwrap_or(""))
         .arg("--merge-output-format")
@@ -238,7 +281,7 @@ fn yt_dlp(vid: &Video, use_cookies: bool) -> Result<()> {
 
     if output.status.success() {
         let via = if use_cookies { "cookies" } else { "no cookies" };
-        Log::info(format!("Video {} downloaded ({via})", vid.id));
+        Log::info(format!("Video {} downloaded ({route}, {via})", vid.id));
         Ok(())
     } else {
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -252,14 +295,23 @@ mod test_download {
     use super::*;
     #[test]
     fn test_yt_download() {
-        let username = "".to_string();
-        let id = 0;
+        let username = "example_creator".to_string();
+        let id = 7000000000000000001;
         let video = Video::new(
             format!("https://www.tiktok.com/@{}/video/{}", username, id),
             id,
             username,
         );
-        assert_eq!(yt_dlp(&video, false).is_ok(), true);
+        assert_eq!(
+            yt_dlp(
+                &video,
+                &resolve_executable_path(VPN_YT_DLP_EXE),
+                false,
+                "test"
+            )
+            .is_ok(),
+            true
+        );
         assert_eq!(video.file_path().unwrap().exists(), true);
     }
 }

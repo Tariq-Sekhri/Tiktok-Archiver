@@ -199,6 +199,22 @@ async fn ensure_yt_dlp() -> Result<()> {
         }
     }
 
+    let primary_ytdlp_path = resolve_executable_path("yt-dlp.exe");
+    let direct_ytdlp_path = state_dir().join("yt-dlp-direct.exe");
+    if !direct_ytdlp_path.is_file() {
+        fs::copy(&primary_ytdlp_path, &direct_ytdlp_path)?;
+        Log::info(format!(
+            "Created direct-network yt-dlp copy at {}. Keep it outside the VPN split-tunnel list.",
+            direct_ytdlp_path.display()
+        ));
+    }
+    if !is_ytdlp_runnable(&direct_ytdlp_path) {
+        return Err(anyhow!(format!(
+            "direct-network yt-dlp is not runnable: {}",
+            direct_ytdlp_path.display()
+        )));
+    }
+
     let _ = YT_DLP_READY.set(());
     Ok(())
 }

@@ -52,7 +52,16 @@ pub fn download_selected(
                 .map(|index| (source.clone(), index))
         });
         match found {
-            Some(item) => queue.push(item),
+            Some((source, index)) => {
+                let video = &mut seen_vids.get_mut(&source).expect("source exists")[index];
+                if !video.file_path()?.is_file() {
+                    video.download_status = crate::db::video::DownloadStatus::NotDownloaded;
+                    video.source_available = true;
+                    video.browser_download_attempted = false;
+                    video.download_date = None;
+                }
+                queue.push((source, index));
+            }
             None => Log::error(format!(
                 "targeted browser retry: video {id} was not found in seen_videos.json"
             )),

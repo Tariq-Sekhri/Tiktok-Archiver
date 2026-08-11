@@ -10,6 +10,7 @@ use headless_chrome::{
     protocol::cdp::Network::{Cookie, CookieParam, CookieSameSite, SetCookies},
     Browser,
 };
+use regex::Regex;
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
 use std::{
@@ -137,10 +138,53 @@ impl BrowserSession {
     }
 
     pub fn video_candidates(&self, video_url: &str, video_id: i64) -> Result<Vec<VideoCandidate>> {
-        const HANDLER_NAME: &str = "tta-browser-video-candidates";
+        const HANDLER_NAME: &str = "tta-exact-click-video-candidates";
         const PLAYBACK_WAIT: Duration = Duration::from_secs(6);
+        const FIND_CARD_PASSES: usize = 20;
 
         let tab = self.tab()?;
+        let profile_url = video_url
+            .split("/video/")
+            .next()
+            .filter(|url| url.starts_with("https://www.tiktok.com/@"))
+            .ok_or_else(|| anyhow!("video {video_id} has an invalid TikTok profile URL"))?;
+        Log::info(format!(
+            "browser download: opening profile before clicking video {video_id}"
+        ));
+        tab.navigate_to(profile_url)
+            .with_context(|| format!("navigate to profile for video {video_id}"))?;
+        tab.wait_until_navigated()
+            .with_context(|| format!("wait for profile before video {video_id}"))?;
+        let id_text = serde_json::to_string(&video_id.to_string())?;
+        let find_script = format!(
+            r#"Array.from(document.querySelectorAll('a[href*="/video/"]')).some(a => a.href.includes('/video/' + {id_text}))"#
+        );
+        let mut found = false;
+        for pass in 0..FIND_CARD_PASSES {
+            found = tab
+                .evaluate(&find_script, true)?
+                .value
+                .and_then(|value| value.as_bool())
+                .unwrap_or(false);
+            if found {
+                break;
+            }
+            tab.evaluate(
+                "window.scrollBy(0, Math.max(window.innerHeight * 0.85, 700))",
+                false,
+            )?;
+            Log::dev(format!(
+                "[browser-download] video {video_id}: profile card not visible, scroll pass {}",
+                pass + 1
+            ));
+            std::thread::sleep(Duration::from_secs(2));
+        }
+        if !found {
+            return Err(anyhow!(
+                "video {video_id} was not found on its creator profile after {FIND_CARD_PASSES} slow scroll passes"
+            ));
+        }
+
         let observed = Arc::new(Mutex::new(Vec::<VideoCandidate>::new()));
         let observed_for_handler = Arc::clone(&observed);
         let _ = tab.deregister_response_handling(HANDLER_NAME);
@@ -150,104 +194,94 @@ impl BrowserSession {
                 let response = event.response;
                 let mime = response.mime_type.to_ascii_lowercase();
                 let url = response.url;
-                let looks_like_video = mime.starts_with("video/")
-                    || url.contains("/video/tos/")
-                    || url.contains("video_id=")
-                    || url.contains("mime_type=video");
-                if response.status >= 200 && response.status < 400 && looks_like_video {
+                if response.status >= 200
+                    && response.status < 400
+                    && (mime.starts_with("video/")
+                        || url.contains("/video/tos/")
+                        || url.contains("mime_type=video"))
+                {
                     if let Ok(mut candidates) = observed_for_handler.lock() {
                         candidates.push(VideoCandidate {
                             url,
                             mime_type: mime,
-                            source: "network",
+                            source: "exact-card-click-network",
                         });
                     }
                 }
             }),
         )?;
 
-        let capture_result = (|| -> Result<()> {
-            Log::info(format!(
-                "browser download: opening video {video_id} in authenticated tab"
-            ));
-            tab.navigate_to(video_url)
-                .with_context(|| format!("navigate to video {video_id}"))?;
-            tab.wait_until_navigated()
-                .with_context(|| format!("wait for video {video_id} navigation"))?;
+        let capture_result = (|| -> Result<Vec<VideoCandidate>> {
+            let click_script = format!(
+                r#"(() => {{ const a = Array.from(document.querySelectorAll('a[href*="/video/"]')).find(a => a.href.includes('/video/' + {id_text})); if (!a) return false; a.click(); return true; }})()"#
+            );
+            let clicked = tab
+                .evaluate(&click_script, true)?
+                .value
+                .and_then(|value| value.as_bool())
+                .unwrap_or(false);
+            if !clicked {
+                return Err(anyhow!("video {video_id} card disappeared before click"));
+            }
+            let expected_path = format!("/video/{video_id}");
+            let deadline = Instant::now() + Duration::from_secs(20);
+            while Instant::now() < deadline && !tab.get_url().contains(&expected_path) {
+                std::thread::sleep(Duration::from_millis(250));
+            }
+            if !tab.get_url().contains(&expected_path) {
+                return Err(anyhow!(
+                    "clicked video {video_id}, but browser URL did not reach the exact post"
+                ));
+            }
             tab.wait_for_element_with_custom_timeout("video", Duration::from_secs(20))
                 .with_context(|| format!("wait for playable video element {video_id}"))?;
             tab.evaluate(
                 r#"
                 (async function() {
-                    const videos = Array.from(document.querySelectorAll('video'));
-                    for (const video of videos) {
+                    for (const video of document.querySelectorAll('video')) {
                         video.muted = true;
                         try { await video.play(); } catch (_) {}
                     }
-                    return videos.length;
                 })()
                 "#,
                 true,
-            )
-            .with_context(|| format!("start video {video_id} playback"))?;
+            )?;
             std::thread::sleep(PLAYBACK_WAIT);
 
-            let dom_urls = tab
+            let html = tab.get_content()?;
+            let mut candidates = exact_video_candidates_from_html(&html, video_id)?;
+            let current_sources = tab
                 .evaluate(
-                    r#"
-                    (function() {
-                        const urls = [];
-                        for (const video of document.querySelectorAll('video')) {
-                            for (const value of [video.currentSrc, video.src]) {
-                                if (typeof value === 'string' && value.startsWith('https://')) urls.push(value);
-                            }
-                            for (const source of video.querySelectorAll('source')) {
-                                if (typeof source.src === 'string' && source.src.startsWith('https://')) urls.push(source.src);
-                            }
-                        }
-                        return Array.from(new Set(urls));
-                    })()
-                    "#,
+                    "Array.from(document.querySelectorAll('video')).map(v => v.currentSrc || v.src).filter(v => typeof v === 'string' && v.startsWith('https://'))",
                     true,
-                )
-                .with_context(|| format!("read video element sources for {video_id}"))?
+                )?
                 .value
                 .and_then(|value| value.as_array().cloned())
                 .unwrap_or_default();
-
-            if let Ok(mut candidates) = observed.lock() {
-                for value in dom_urls {
-                    if let Some(url) = value.as_str() {
-                        candidates.push(VideoCandidate {
-                            url: url.to_string(),
-                            mime_type: "video/mp4".to_string(),
-                            source: "video-element",
-                        });
-                    }
-                }
+            candidates.extend(current_sources.into_iter().filter_map(|value| {
+                value.as_str().map(|url| VideoCandidate {
+                    url: url.to_string(),
+                    mime_type: "video/mp4".to_string(),
+                    source: "exact-card-click-current-src",
+                })
+            }));
+            if let Ok(network) = observed.lock() {
+                candidates.extend(network.iter().cloned());
             }
-            Ok(())
+            Ok(candidates)
         })();
         let _ = tab.deregister_response_handling(HANDLER_NAME);
-        capture_result?;
-
-        let mut candidates = observed
-            .lock()
-            .map_err(|_| anyhow!("video candidate collector was poisoned"))?
-            .clone();
-        candidates.retain(|candidate| candidate.url.starts_with("https://"));
-        candidates.sort_by_key(|candidate| {
-            if candidate.source == "video-element" {
-                0
-            } else {
-                1
-            }
+        let mut candidates = capture_result?;
+        candidates.sort_by_key(|candidate| match candidate.source {
+            "exact-item-data" => 0,
+            "exact-card-click-current-src" => 1,
+            _ => 2,
         });
         let mut seen = HashSet::new();
         candidates.retain(|candidate| seen.insert(candidate.url.clone()));
         if candidates.is_empty() {
             return Err(anyhow!(
-                "video {video_id} played but no downloadable HTTPS media source was observed"
+                "video {video_id} loaded, but its exact embedded item data contained no downloadable media URL"
             ));
         }
         Log::dev(format!(
@@ -255,6 +289,105 @@ impl BrowserSession {
             candidates.len()
         ));
         Ok(candidates)
+    }
+}
+
+fn exact_video_candidates_from_html(html: &str, video_id: i64) -> Result<Vec<VideoCandidate>> {
+    let script_re = Regex::new(
+        r#"(?s)<script[^>]*id=["'](?:__UNIVERSAL_DATA_FOR_REHYDRATION__|SIGI_STATE)["'][^>]*>(.*?)</script>"#,
+    )?;
+    let mut urls = Vec::new();
+    for capture in script_re.captures_iter(html) {
+        let Some(json) = capture.get(1).map(|value| value.as_str()) else {
+            continue;
+        };
+        let Ok(root) = serde_json::from_str::<serde_json::Value>(json) else {
+            continue;
+        };
+        collect_exact_item_media(&root, video_id, &mut urls);
+    }
+    Ok(urls
+        .into_iter()
+        .filter(|url| url.starts_with("https://"))
+        .map(|url| VideoCandidate {
+            url,
+            mime_type: "video/mp4".to_string(),
+            source: "exact-item-data",
+        })
+        .collect())
+}
+
+fn collect_exact_item_media(value: &serde_json::Value, video_id: i64, urls: &mut Vec<String>) {
+    match value {
+        serde_json::Value::Object(object) => {
+            let matches_id = object
+                .get("id")
+                .or_else(|| object.get("aweme_id"))
+                .map(|value| match value {
+                    serde_json::Value::String(id) => id == &video_id.to_string(),
+                    serde_json::Value::Number(id) => id.as_i64() == Some(video_id),
+                    _ => false,
+                })
+                .unwrap_or(false);
+            if matches_id {
+                if let Some(video) = object.get("video") {
+                    collect_media_urls(video, "video", urls);
+                }
+            }
+            for child in object.values() {
+                collect_exact_item_media(child, video_id, urls);
+            }
+        }
+        serde_json::Value::Array(values) => {
+            for child in values {
+                collect_exact_item_media(child, video_id, urls);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn collect_media_urls(value: &serde_json::Value, path: &str, urls: &mut Vec<String>) {
+    match value {
+        serde_json::Value::String(url) => {
+            let path = path.to_ascii_lowercase();
+            let is_media_path = path.contains("playaddr")
+                || path.contains("downloadaddr")
+                || path.contains("bitrateinfo")
+                || path.contains("url_list")
+                || path.contains("urllist");
+            let is_image_path = path.contains("cover")
+                || path.contains("poster")
+                || path.contains("image")
+                || path.contains("music");
+            if is_media_path && !is_image_path {
+                urls.push(url.clone());
+            }
+        }
+        serde_json::Value::Object(object) => {
+            for (key, child) in object {
+                collect_media_urls(child, &format!("{path}.{key}"), urls);
+            }
+        }
+        serde_json::Value::Array(values) => {
+            for child in values {
+                collect_media_urls(child, path, urls);
+            }
+        }
+        _ => {}
+    }
+}
+
+#[cfg(test)]
+mod browser_download_tests {
+    use super::*;
+
+    #[test]
+    fn exact_item_extraction_rejects_other_video_urls() {
+        let html = r#"<script id="__UNIVERSAL_DATA_FOR_REHYDRATION__">{"items":[{"id":"123","video":{"playAddr":"https://cdn.example/123.mp4"}},{"id":"999","video":{"playAddr":"https://cdn.example/999.mp4"}}]}</script>"#;
+        let candidates = exact_video_candidates_from_html(html, 123).unwrap();
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(candidates[0].url, "https://cdn.example/123.mp4");
     }
 }
 //v1
@@ -789,9 +922,12 @@ pub fn launch_browser_with_cookies(url: &str, headless: bool) -> Result<BrowserS
             .with_context(|| format!("Timed out waiting for {} before cookie injection", url))?;
         std::thread::sleep(Duration::from_millis(500));
         inject_cookies(&tab, cookie_params, url)?;
-        tab.navigate_to(url)
-            .with_context(|| format!("Failed to navigate to {} after cookie injection", url))?;
-        tab.wait_until_navigated()
+        // Reload the existing page after injection instead of navigating to the
+        // identical URL. TikTok's SPA can suppress the navigation event for a
+        // same-URL navigate, leaving a healthy page stuck in our wait.
+        tab.reload(false, None)
+            .with_context(|| format!("Failed to reload {} after cookie injection", url))?;
+        tab.wait_for_element_with_custom_timeout("body", Duration::from_secs(20))
             .with_context(|| format!("Timed out waiting for {} after cookie injection", url))?;
     } else {
         tab.navigate_to(url)

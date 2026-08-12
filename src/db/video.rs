@@ -136,6 +136,20 @@ impl Video {
             }
         }
     }
+
+    pub fn video_not_found_on_profile(&mut self) -> u8 {
+        self.browser_download_attempted = true;
+        let failures = match self.download_status {
+            DownloadStatus::Downloaded => 0,
+            DownloadStatus::NotDownloaded => 1,
+            DownloadStatus::DownloadFailed(n) => n.saturating_add(1),
+        };
+        self.download_status = DownloadStatus::DownloadFailed(failures);
+        // The loaded profile has passed this globally increasing post ID, so
+        // the post is no longer available from its source profile.
+        self.source_available = false;
+        failures
+    }
 }
 
 pub fn videos_file() -> Result<PathBuf> {

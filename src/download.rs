@@ -37,6 +37,18 @@ pub fn download_pending_for_source(
     run_download_queue(session, seen_vids, queue, source_key)
 }
 
+pub fn pending_profile_sources(seen_vids: &HashMap<String, Vec<Video>>) -> Vec<String> {
+    let mut sources = seen_vids
+        .iter()
+        .filter(|(source, videos)| {
+            source.as_str() != "favorite" && videos.iter().any(Video::is_pending)
+        })
+        .map(|(source, _)| source.clone())
+        .collect::<Vec<_>>();
+    sources.sort();
+    sources
+}
+
 pub fn download_selected(
     session: &BrowserSession,
     seen_vids: &mut HashMap<String, Vec<Video>>,
@@ -117,8 +129,18 @@ fn run_download_queue(
                 ));
             }
             Err(error) => {
-                seen_vids.get_mut(source_key).expect("source key exists")[*video_index]
-                    .download_failed(&error);
+                if is_missing_profile_card_error(&error) {
+                    let entry = &mut seen_vids.get_mut(source_key).expect("source key exists")
+                        [*video_index];
+                    let failures = entry.video_not_found_on_profile();
+                    Log::info(format!(
+                        "Video {} was not present on @{}'s loaded profile; recorded non-blocking failure {failures}",
+                        snapshot.id, snapshot.username
+                    ));
+                } else {
+                    seen_vids.get_mut(source_key).expect("source key exists")[*video_index]
+                        .download_failed(&error);
+                }
                 Log::error(format!(
                     "browser download {} failed: {error:#}",
                     snapshot.id
@@ -142,6 +164,12 @@ fn run_download_queue(
     Ok(())
 }
 
+fn is_missing_profile_card_error(error: &anyhow::Error) -> bool {
+    error
+        .chain()
+        .any(|cause| cause.to_string().contains("was not found on its creator profile"))
+}
+
 fn download_video_from_browser(session: &BrowserSession, video: &Video) -> Result<()> {
     let target = video.file_path()?;
     Log::dev(format!(
@@ -161,7 +189,7 @@ fn download_video_from_browser(session: &BrowserSession, video: &Video) -> Resul
         fs::create_dir_all(parent)?;
     }
 
-    let candidates = session.video_candidates(&video.url, video.id)?;
+    let candidates = session.video_candidates(&video.url, video.id, video.is_fav)?;
     let cookies = browser_cookie_header(session)?;
     let mut failures = Vec::new();
     for (index, candidate) in candidates.iter().enumerate() {

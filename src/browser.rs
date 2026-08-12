@@ -19,9 +19,14 @@ use std::{
     fs,
     path::PathBuf,
     process::Command,
-    sync::{Arc, Mutex},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, Mutex,
+    },
     time::{Duration, Instant},
 };
+
+static HTML_DUMP_SEQUENCE: AtomicU64 = AtomicU64::new(1);
 
 const SESSION_COOKIE_NAMES: &[&str] = &[
     "sid_tt",
@@ -137,52 +142,101 @@ impl BrowserSession {
             .ok_or_else(|| anyhow!("browser session closed"))
     }
 
-    pub fn video_candidates(&self, video_url: &str, video_id: i64) -> Result<Vec<VideoCandidate>> {
+    pub fn ensure_tiktok_authenticated(&self, action: &str) -> Result<()> {
+        let tab = self.tab()?;
+        let logged_out = tab
+            .evaluate(
+                r#"(() => {
+                    const text = document.body?.innerText || '';
+                    return text.includes('What would you like to watch on TikTok?')
+                        && /\bLog in\b/.test(text);
+                })()"#,
+                true,
+            )?
+            .value
+            .and_then(|value| value.as_bool())
+            .unwrap_or(false);
+        if logged_out {
+            dump_html_if_dev(self, &format!("logged-out-{action}"));
+            return Err(anyhow!(
+                "TikTok logged-out onboarding detected during {action}; restart the browser session"
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn video_candidates(
+        &self,
+        video_url: &str,
+        video_id: i64,
+        stay_on_current_grid: bool,
+    ) -> Result<Vec<VideoCandidate>> {
         const HANDLER_NAME: &str = "tta-exact-click-video-candidates";
         const PLAYBACK_WAIT: Duration = Duration::from_secs(6);
-        const FIND_CARD_PASSES: usize = 20;
-
         let tab = self.tab()?;
-        let profile_url = video_url
-            .split("/video/")
-            .next()
-            .filter(|url| url.starts_with("https://www.tiktok.com/@"))
+        let username = video_url
+            .strip_prefix("https://www.tiktok.com/@")
+            .and_then(|url| url.split("/video/").next())
+            .filter(|username| !username.is_empty() && !username.contains('/'))
             .ok_or_else(|| anyhow!("video {video_id} has an invalid TikTok profile URL"))?;
-        Log::info(format!(
-            "browser download: opening profile before clicking video {video_id}"
-        ));
-        tab.navigate_to(profile_url)
-            .with_context(|| format!("navigate to profile for video {video_id}"))?;
-        tab.wait_until_navigated()
-            .with_context(|| format!("wait for profile before video {video_id}"))?;
+        if stay_on_current_grid {
+            Log::info(format!(
+                "browser download: keeping Favorites open before clicking video {video_id}"
+            ));
+        } else {
+            Log::info(format!(
+                "browser download: opening or reusing @{username} before clicking video {video_id}"
+            ));
+            navigate_to_profile_via_search(self, username)
+                .with_context(|| format!("open @{username} through search for video {video_id}"))?;
+        }
+        dump_html_if_dev(self, &format!("video-{video_id}-profile-ready"));
         let id_text = serde_json::to_string(&video_id.to_string())?;
         let find_script = format!(
             r#"Array.from(document.querySelectorAll('a[href*="/video/"]')).some(a => a.href.includes('/video/' + {id_text}))"#
         );
-        let mut found = false;
-        for pass in 0..FIND_CARD_PASSES {
-            found = tab
+        let mut pass = 0u32;
+        loop {
+            pass += 1;
+            self.ensure_tiktok_authenticated(&format!("video-{video_id}-scroll-{pass}"))?;
+            let found = tab
                 .evaluate(&find_script, true)?
                 .value
                 .and_then(|value| value.as_bool())
                 .unwrap_or(false);
             if found {
+                dump_html_if_dev(self, &format!("video-{video_id}-card-found"));
                 break;
             }
+            let oldest_loaded_id = oldest_loaded_profile_video_id(tab)?;
+            if !stay_on_current_grid {
+                if let Some(oldest_loaded_id) = oldest_loaded_id {
+                    if oldest_loaded_id <= video_id {
+                        return Err(anyhow!(
+                            "video {video_id} was not found on its creator profile after the loaded cards reached older ID {oldest_loaded_id}"
+                        ));
+                    }
+                }
+            }
+            let scroll_before = profile_scroll_position(tab)?;
             tab.evaluate(
                 "window.scrollBy(0, Math.max(window.innerHeight * 0.85, 700))",
                 false,
             )?;
+            let current_id = oldest_loaded_id
+                .map(|id| id.to_string())
+                .unwrap_or_else(|| "no-video-id-yet".to_string());
             Log::dev(format!(
-                "[browser-download] video {video_id}: profile card not visible, scroll pass {}",
-                pass + 1
+                "[browser-download] video {video_id}: scroll {pass} - {current_id}"
             ));
+            dump_html_if_dev(self, &format!("video-{video_id}-scroll-{pass}"));
             std::thread::sleep(Duration::from_secs(2));
-        }
-        if !found {
-            return Err(anyhow!(
-                "video {video_id} was not found on its creator profile after {FIND_CARD_PASSES} slow scroll passes"
-            ));
+            let scroll_after = profile_scroll_position(tab)?;
+            if scroll_after <= scroll_before {
+                return Err(anyhow!(
+                    "video {video_id} was not found on its creator profile after reaching the end of the loaded profile"
+                ));
+            }
         }
 
         let observed = Arc::new(Mutex::new(Vec::<VideoCandidate>::new()));
@@ -233,6 +287,7 @@ impl BrowserSession {
                     "clicked video {video_id}, but browser URL did not reach the exact post"
                 ));
             }
+            dump_html_if_dev(self, &format!("video-{video_id}-card-clicked"));
             tab.wait_for_element_with_custom_timeout("video", Duration::from_secs(20))
                 .with_context(|| format!("wait for playable video element {video_id}"))?;
             tab.evaluate(
@@ -246,6 +301,7 @@ impl BrowserSession {
                 "#,
                 true,
             )?;
+            dump_html_if_dev(self, &format!("video-{video_id}-playback-started"));
             std::thread::sleep(PLAYBACK_WAIT);
 
             let html = tab.get_content()?;
@@ -271,7 +327,13 @@ impl BrowserSession {
             Ok(candidates)
         })();
         let _ = tab.deregister_response_handling(HANDLER_NAME);
+        // Keep the creator's grid open for the next queued video.  This avoids a
+        // second search for the same creator after every successful card click.
+        let close_result = close_video_to_grid(self, username, stay_on_current_grid);
         let mut candidates = capture_result?;
+        close_result.with_context(|| {
+            format!("close video {video_id} and return to @{username}'s profile")
+        })?;
         candidates.sort_by_key(|candidate| match candidate.source {
             "exact-item-data" => 0,
             "exact-card-click-current-src" => 1,
@@ -290,6 +352,321 @@ impl BrowserSession {
         ));
         Ok(candidates)
     }
+}
+
+pub fn dump_html_if_dev(session: &BrowserSession, action: &str) {
+    if !dev_mode_enabled() {
+        return;
+    }
+    let tab = match session.tab() {
+        Ok(tab) => tab,
+        Err(error) => {
+            Log::dev(format!("[html-dump] skipped {action}: {error:#}"));
+            return;
+        }
+    };
+    let html = match tab.get_content() {
+        Ok(html) => html,
+        Err(error) => {
+            Log::dev(format!("[html-dump] failed {action}: get_content: {error:#}"));
+            return;
+        }
+    };
+    let safe_action = action
+        .chars()
+        .map(|character| {
+            if character.is_ascii_alphanumeric() || matches!(character, '-' | '_') {
+                character
+            } else {
+                '_'
+            }
+        })
+        .collect::<String>();
+    let sequence = HTML_DUMP_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+    let timestamp = chrono::Local::now().format("%Y%m%d-%H%M%S-%3f");
+    let directory = state_dir().join("html_dumps");
+    let path = directory.join(format!("{timestamp}-{sequence:05}-{safe_action}.html"));
+    let url = tab.get_url();
+    let content = format!("<!-- action={action} url={url} -->\n{html}");
+    match fs::create_dir_all(&directory).and_then(|_| fs::write(&path, content)) {
+        Ok(()) => Log::dev(format!(
+            "[html-dump] action={action} bytes={} path={}",
+            html.len(),
+            path.display()
+        )),
+        Err(error) => Log::dev(format!(
+            "[html-dump] failed {action}: write {}: {error}",
+            path.display()
+        )),
+    }
+}
+
+fn normalized_tiktok_username(username: &str) -> Result<&str> {
+    let username = username.trim().trim_start_matches('@');
+    if username.is_empty()
+        || !username
+            .chars()
+            .all(|character| character.is_ascii_alphanumeric() || matches!(character, '_' | '.'))
+    {
+        return Err(anyhow!("invalid TikTok username: {username:?}"));
+    }
+    Ok(username)
+}
+
+fn oldest_loaded_profile_video_id(tab: &Arc<headless_chrome::Tab>) -> Result<Option<i64>> {
+    // TikTok IDs exceed JavaScript's safe-integer range.  The DevTools
+    // evaluate result has also proven unreliable for those strings, whereas
+    // the rendered HTML preserves each href verbatim.
+    let html = tab.get_content().context("read profile HTML for video IDs")?;
+    let href_re = Regex::new(r#"href=["'][^"']*/video/(\d+)"#)?;
+    Ok(href_re
+        .captures_iter(&html)
+        .filter_map(|capture| capture.get(1)?.as_str().parse::<i64>().ok())
+        .min())
+}
+
+fn profile_scroll_position(tab: &Arc<headless_chrome::Tab>) -> Result<i64> {
+    Ok(tab
+        .evaluate("Math.floor(window.scrollY)", true)?
+        .value
+        .and_then(|value| value.as_i64())
+        .unwrap_or_default())
+}
+
+fn close_video_to_grid(
+    session: &BrowserSession,
+    username: &str,
+    is_favorites_grid: bool,
+) -> Result<()> {
+    const CLOSE_WAIT: Duration = Duration::from_secs(20);
+
+    let tab = session.tab()?;
+
+    session.ensure_tiktok_authenticated(&format!("profile-{username}-start"))?;
+    let wanted_path = format!("/@{username}");
+    let wanted_path_json = serde_json::to_string(&wanted_path)?;
+    let grid_is_ready = if is_favorites_grid {
+        r#"!location.pathname.includes('/video/')
+            && Array.from(document.querySelectorAll('a[href*="/video/"]')).some(link => link.getClientRects().length > 0)"#
+            .to_string()
+    } else {
+        format!(
+            r#"location.pathname.toLowerCase() === {wanted_path_json}.toLowerCase()
+                && Array.from(document.querySelectorAll('a[href*="/video/"]')).some(link => link.getClientRects().length > 0)"#
+        )
+    };
+    let already_closed = tab
+        .evaluate(&grid_is_ready, true)?
+        .value
+        .and_then(|value| value.as_bool())
+        .unwrap_or(false);
+    if already_closed {
+        return Ok(());
+    }
+
+    let grid_label = if is_favorites_grid { "favorites" } else { username };
+    Log::dev(format!("[{grid_label}] closing video with the top-left X"));
+    dump_html_if_dev(session, &format!("grid-{grid_label}-before-video-close"));
+    let clicked_close = tab
+        .evaluate(
+            r#"
+            (() => {
+                const close = document.querySelector(
+                    '[data-e2e="browse-close"], [data-e2e="close-button"], button[aria-label="Close"], button[aria-label*="Close"]'
+                );
+                if (!close || close.getClientRects().length === 0) return false;
+                close.click();
+                return true;
+            })()
+            "#,
+            true,
+        )?
+        .value
+        .and_then(|value| value.as_bool())
+        .unwrap_or(false);
+    if !clicked_close {
+        return Err(anyhow!("top-left video close button was not available"));
+    }
+    dump_html_if_dev(session, &format!("grid-{grid_label}-after-video-close-click"));
+
+    let deadline = Instant::now() + CLOSE_WAIT;
+    while Instant::now() < deadline {
+        let returned_to_profile = tab
+            .evaluate(&grid_is_ready, true)?
+            .value
+            .and_then(|value| value.as_bool())
+            .unwrap_or(false);
+        if returned_to_profile {
+            dump_html_if_dev(session, &format!("grid-{grid_label}-video-closed"));
+            Log::dev(format!(
+                "[@{username}] returned to profile after video close"
+            ));
+            return Ok(());
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
+    Err(anyhow!(
+        "top-left video close button was clicked, but the {grid_label} grid did not become ready within {}s",
+        CLOSE_WAIT.as_secs()
+    ))
+}
+
+pub fn navigate_to_profile_via_search(session: &BrowserSession, username: &str) -> Result<()> {
+    const RESULT_WAIT: Duration = Duration::from_secs(30);
+    const PROFILE_WAIT: Duration = Duration::from_secs(30);
+    const VIDEOS_WAIT: Duration = Duration::from_secs(30);
+
+    let username = normalized_tiktok_username(username)?;
+    let search_url = format!("https://www.tiktok.com/search?q={username}");
+    let wanted_path = format!("/@{username}");
+    let wanted_path_json = serde_json::to_string(&wanted_path)?;
+    let video_path = format!("/@{username}/video/");
+    let video_path_json = serde_json::to_string(&video_path)?;
+    let videos_ready_script = format!(
+        r#"Array.from(document.querySelectorAll('a[href*="/video/"]')).some(link => {{
+            try {{
+                return new URL(link.href, location.origin).pathname.toLowerCase().startsWith({video_path_json}.toLowerCase());
+            }} catch (_) {{
+                return false;
+            }}
+        }})"#
+    );
+    let tab = session.tab()?;
+
+    let already_on_ready_profile = tab
+        .evaluate(
+            &format!(
+                "location.pathname.toLowerCase() === {}.toLowerCase() && ({videos_ready_script})",
+                wanted_path_json
+            ),
+            true,
+        )
+        .with_context(|| format!("check whether @{username} profile is already ready"))?
+        .value
+        .and_then(|value| value.as_bool())
+        .unwrap_or(false);
+    if already_on_ready_profile {
+        Log::dev(format!(
+            "[@{username}] reusing the profile opened through search; videos are ready"
+        ));
+        dump_html_if_dev(session, &format!("profile-{username}-reused"));
+        return Ok(());
+    }
+
+    Log::dev(format!(
+        "[@{username}] opening exact-username search: {search_url}"
+    ));
+    tab.navigate_to(&search_url)
+        .with_context(|| format!("navigate to search for @{username}"))?;
+    tab.wait_until_navigated()
+        .with_context(|| format!("wait for @{username} search page"))?;
+    tab.wait_for_element_with_custom_timeout("body", Duration::from_secs(20))
+        .with_context(|| format!("wait for @{username} search body"))?;
+    session.ensure_tiktok_authenticated(&format!("profile-{username}-search"))?;
+    dump_html_if_dev(session, &format!("profile-{username}-search-loaded"));
+    std::thread::sleep(Duration::from_secs(2));
+    if click_refresh_if_present(session)? {
+        Log::dev(format!("[@{username}] refreshed the search results page"));
+        dump_html_if_dev(session, &format!("profile-{username}-search-refreshed"));
+        std::thread::sleep(Duration::from_secs(3));
+    }
+
+    let click_exact_result = format!(
+        r#"
+        (() => {{
+            const wanted = {wanted_path_json}.toLowerCase();
+            const links = Array.from(document.querySelectorAll('a[href]'));
+            const result = links.find(link => {{
+                try {{
+                    return new URL(link.href, location.origin).pathname.toLowerCase() === wanted
+                        && link.getClientRects().length > 0;
+                }} catch (_) {{
+                    return false;
+                }}
+            }});
+            if (!result) return false;
+            result.scrollIntoView({{ block: 'center', inline: 'nearest' }});
+            result.click();
+            return true;
+        }})()
+        "#
+    );
+    let result_deadline = Instant::now() + RESULT_WAIT;
+    let mut clicked = false;
+    while Instant::now() < result_deadline {
+        clicked = tab
+            .evaluate(&click_exact_result, true)
+            .with_context(|| format!("find exact @{username} search result"))?
+            .value
+            .and_then(|value| value.as_bool())
+            .unwrap_or(false);
+        if clicked {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    }
+    if !clicked {
+        return Err(anyhow!(
+            "exact @{username} user result did not appear on {search_url} within {}s",
+            RESULT_WAIT.as_secs()
+        ));
+    }
+    Log::dev(format!("[@{username}] clicked the first exact user result"));
+    dump_html_if_dev(session, &format!("profile-{username}-search-result-clicked"));
+
+    let profile_ready_script = format!(
+        "location.pathname.toLowerCase() === {}.toLowerCase()",
+        wanted_path_json
+    );
+    let profile_deadline = Instant::now() + PROFILE_WAIT;
+    let mut profile_ready = false;
+    while Instant::now() < profile_deadline {
+        profile_ready = tab
+            .evaluate(&profile_ready_script, true)
+            .with_context(|| format!("check @{username} profile navigation"))?
+            .value
+            .and_then(|value| value.as_bool())
+            .unwrap_or(false);
+        if profile_ready {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
+    if !profile_ready {
+        return Err(anyhow!(
+            "clicked @{username}, but the browser did not reach the exact profile within {}s (current URL: {})",
+            PROFILE_WAIT.as_secs(),
+            tab.get_url()
+        ));
+    }
+    session.ensure_tiktok_authenticated(&format!("profile-{username}-opened"))?;
+
+    let videos_deadline = Instant::now() + VIDEOS_WAIT;
+    let mut videos_ready = false;
+    while Instant::now() < videos_deadline {
+        videos_ready = tab
+            .evaluate(&videos_ready_script, true)
+            .with_context(|| format!("wait for @{username} profile videos"))?
+            .value
+            .and_then(|value| value.as_bool())
+            .unwrap_or(false);
+        if videos_ready {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    }
+    if !videos_ready {
+        return Err(anyhow!(
+            "@{username} profile opened through search, but its videos did not load within {}s",
+            VIDEOS_WAIT.as_secs()
+        ));
+    }
+
+    Log::dev(format!(
+        "[@{username}] search-first profile navigation complete; videos are ready"
+    ));
+    dump_html_if_dev(session, &format!("profile-{username}-videos-ready"));
+    Ok(())
 }
 
 fn exact_video_candidates_from_html(html: &str, video_id: i64) -> Result<Vec<VideoCandidate>> {
@@ -389,6 +766,16 @@ mod browser_download_tests {
         assert_eq!(candidates.len(), 1);
         assert_eq!(candidates[0].url, "https://cdn.example/123.mp4");
     }
+
+    #[test]
+    fn search_navigation_accepts_tiktok_username_characters() {
+        assert_eq!(
+            normalized_tiktok_username(" @example_creator ").unwrap(),
+            "example_creator"
+        );
+        assert!(normalized_tiktok_username("not/a/profile").is_err());
+        assert!(normalized_tiktok_username("").is_err());
+    }
 }
 //v1
 pub fn is_headless() -> bool {
@@ -409,7 +796,7 @@ pub fn navigate_to_fav(session: &BrowserSession) -> Result<()> {
         .context("wait for nav-profile")?
         .click()
         .context("click nav-profile")?;
-    std::thread::sleep(Duration::from_secs(1));
+    dump_html_if_dev(session, "favorites-profile-clicked");
     Log::dev("[fav] opening favorites tab".to_string());
     session
         .tab()?
@@ -417,7 +804,12 @@ pub fn navigate_to_fav(session: &BrowserSession) -> Result<()> {
         .context("wait for Favorites tab")?
         .click()
         .context("click Favorites tab")?;
-    std::thread::sleep(Duration::from_secs(1));
+    dump_html_if_dev(session, "favorites-tab-clicked");
+    session
+        .tab()?
+        .wait_for_element_with_custom_timeout("a[href*=\"/video/\"]", Duration::from_secs(20))
+        .context("wait for Favorites video cards after click")?;
+    dump_html_if_dev(session, "favorites-videos-ready");
     Log::dev("[fav] favorites page ready".to_string());
     Log::dev_timing("fav_open", t0);
     Ok(())
@@ -444,6 +836,9 @@ pub fn click_refresh_if_present(session: &BrowserSession) -> Result<bool> {
         .value
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
+    if clicked {
+        dump_html_if_dev(session, "refresh-clicked");
+    }
     Ok(clicked)
 }
 //v0
@@ -1031,6 +1426,7 @@ pub fn scroll_to_bottom(session: &BrowserSession) -> Result<()> {
             .value
             .and_then(|v| v.as_bool())
             .unwrap_or(true);
+        dump_html_if_dev(session, "scroll-to-bottom");
 
         if reached_end {
             std::thread::sleep(Duration::from_millis(500));
@@ -1071,6 +1467,7 @@ pub fn scroll_x_times(x: u32, session: &BrowserSession) -> Result<()> {
             .value
             .and_then(|v| v.as_bool())
             .unwrap_or(true);
+        dump_html_if_dev(session, &format!("scroll-pass-{loop_count}"));
 
         if reached_end {
             std::thread::sleep(Duration::from_millis(500));

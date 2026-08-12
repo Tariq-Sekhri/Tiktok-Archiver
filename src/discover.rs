@@ -1,11 +1,10 @@
 use crate::browser::{launch_browser_without_cookies, navigate_to_fav};
-use crate::core::timeout;
-use crate::db::logger::LogLevel;
 use crate::db::video::{append_videos, save_all};
 use crate::{
     browser::{
         clear_tiktok_profile, click_refresh_if_present, cookie_params_have_session,
-        cookie_to_param, load_cookie_params, save_cookies, scroll_x_times, BrowserSession,
+        cookie_to_param, load_cookie_params, navigate_to_profile_via_search, save_cookies,
+        scroll_x_times, BrowserSession,
     },
     db::{logger::Log, video::Video},
 };
@@ -123,15 +122,15 @@ pub async fn fetch_new_videos(
     session: &BrowserSession,
     seen: &mut HashMap<String, Vec<Video>>,
 ) -> Result<()> {
-    let profile_url = format!("https://www.tiktok.com/@{username}?lang=en");
-    Log::dev(format!("[@{username}] navigating to {profile_url}"));
-    let t0 = Instant::now();
-    session.tab()?.navigate_to(profile_url.as_str())?;
     Log::dev(format!(
-        "[@{username}] navigate sent ({}ms), waiting",
+        "[@{username}] starting search-first profile navigation"
+    ));
+    let t0 = Instant::now();
+    navigate_to_profile_via_search(session, username)?;
+    Log::dev(format!(
+        "[@{username}] profile videos ready ({}ms)",
         t0.elapsed().as_millis()
     ));
-    timeout(5, LogLevel::Console).await;
     Log::dev(format!("[@{username}] checking for refresh button"));
     click_refresh_if_present(&session)?;
     let known = seen.get(username).map(|vids| vids.len()).unwrap_or(0);

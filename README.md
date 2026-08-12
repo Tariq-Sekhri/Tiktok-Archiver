@@ -1,5 +1,5 @@
 ## Tiktok Archiver
-Minimal TikTok account watcher and downloader written in Rust (v1.1.0).
+Minimal TikTok account watcher and downloader written in Rust (v2.0.0).
 It watches configured TikTok accounts, keeps a JSON state of seen videos, and downloads missing videos through an authenticated Chrome session while logging activity to level-specific log files under `state/`.
 
 

@@ -1,4 +1,4 @@
-use crate::browser::launch_browser_with_cookies;
+use crate::browser::{launch_browser_with_cookies, navigate_to_profile_via_search};
 use crate::db::config::load_tracked_accounts;
 use crate::db::logger::LogLevel::Console;
 use crate::discover::{fetch_new_fav, fetch_new_videos};
@@ -12,7 +12,7 @@ use crate::{
         },
         video::load_all,
     },
-    download::{download_pending_for_source, download_selected},
+    download::{download_pending_for_source, download_selected, pending_profile_sources},
 };
 use anyhow::Result;
 use rand::seq::SliceRandom;
@@ -38,6 +38,10 @@ async fn log_exit_country() {
         Ok(resp) => Log::dev(format!("exit IP check failed: http {}", resp.status())),
         Err(e) => Log::dev(format!("exit IP check failed: {e:#}")),
     }
+}
+
+fn is_browser_restart_error(detail: &str) -> bool {
+    detail.contains("TikTok logged-out onboarding detected")
 }
 
 pub async fn timeout(wait_secs: u16, level: LogLevel) {
@@ -110,6 +114,10 @@ async fn main_loop(usernames: Vec<String>, config: Config) -> Result<(), Vec<Str
                 Log::error(detail.clone());
                 Log::console(format!("Favorites — failed: {e:#}"));
                 errors.push(detail.clone());
+                if is_browser_restart_error(&detail) {
+                    Log::console("TikTok login screen detected; restarting browser session".to_string());
+                    return Err(errors);
+                }
                 if is_tiktok_slow_down_error(&detail) {
                     Log::info(
                         "TikTok slow-down (HTTP response failure): ending poll immediately"
@@ -155,6 +163,10 @@ async fn main_loop(usernames: Vec<String>, config: Config) -> Result<(), Vec<Str
                     Log::error(detail.clone());
                     Log::console(format!("@{username} — failed: {e:#}"));
                     errors.push(detail.clone());
+                    if is_browser_restart_error(&detail) {
+                        Log::console("TikTok login screen detected; restarting browser session".to_string());
+                        return Err(errors);
+                    }
                     if is_tiktok_slow_down_error(&detail) {
                         Log::info(format!(
                             "TikTok slow-down (HTTP response failure) at @{username}: ending poll immediately"
@@ -189,6 +201,49 @@ async fn main_loop(usernames: Vec<String>, config: Config) -> Result<(), Vec<Str
                     user_count,
                     username
                 ));
+                timeout(20, Console).await;
+            }
+
+            // A video deliberately marked pending must not be skipped merely
+            // because its creator is no longer in the regular polling list.
+            // Visit each remaining creator once, download its whole pending
+            // queue, then move on.  Multiple pending videos for a creator keep
+            // using the same profile after each overlay is closed.
+            for username in pending_profile_sources(&seen) {
+                if usernames.iter().any(|tracked| tracked == &username) {
+                    continue;
+                }
+                Log::console(format!("Retrying pending videos from @{username}"));
+                Log::dev(format!(
+                    "[pending-download] @{username}: opening profile to drain pending queue"
+                ));
+                if let Err(e) = navigate_to_profile_via_search(&session, &username) {
+                    let detail = format!(
+                        "@{username} pending download skipped: could not open profile: {e:#}"
+                    );
+                    Log::error(detail.clone());
+                    Log::console(format!("@{username} â€” profile open failed: {e:#}"));
+                    errors.push(detail.clone());
+                    if is_browser_restart_error(&detail) {
+                        Log::console("TikTok login screen detected; restarting browser session".to_string());
+                        return Err(errors);
+                    }
+                    if is_tiktok_slow_down_error(&detail) {
+                        Log::info(format!(
+                            "TikTok slow-down (HTTP response failure) at @{username}: ending poll immediately"
+                        ));
+                        Log::console(format!(
+                            "@{username} â€” TikTok rate limit signal, stopping poll"
+                        ));
+                        return Err(errors);
+                    }
+                    continue;
+                }
+                if let Err(e) = download_pending_for_source(&session, &mut seen, &username) {
+                    let detail = format!("@{username} pending browser download failed: {e:#}");
+                    Log::error(detail.clone());
+                    errors.push(detail);
+                }
                 timeout(20, Console).await;
             }
         } else {
@@ -261,6 +316,7 @@ pub async fn default_loop() {
             Log::dev("account polling disabled (poll_accounts=false)".to_string());
             Vec::new()
         };
+        let mut restart_browser_now = false;
         match main_loop(accounts, config).await {
             Ok(()) => {
                 handle_poll_cycle_errors(&[]);
@@ -270,6 +326,7 @@ pub async fn default_loop() {
                 ));
             }
             Err(errors) => {
+                restart_browser_now = errors.iter().any(|error| is_browser_restart_error(error));
                 Log::info(format!(
                     "poll cycle finished with {} error(s): elapsed_ms={}",
                     errors.len(),
@@ -284,7 +341,7 @@ pub async fn default_loop() {
             }
         }
         Log::dev_timing("poll_cycle", cycle_start);
-        timeout(5 * 60, LogLevel::Console).await;
+        timeout(if restart_browser_now { 0 } else { 5 * 60 }, LogLevel::Console).await;
     }
 }
 

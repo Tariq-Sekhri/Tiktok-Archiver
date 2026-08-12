@@ -76,7 +76,7 @@ pub static DEV_MODE: OnceLock<bool> = OnceLock::new();
 #[tokio::main]
 async fn main() {
     let mode = parse_args();
-    Log::console(format!("Tiktok-Archiver 1.1.0 | Run Mode:{:?}", mode));
+    Log::console(format!("Tiktok-Archiver 2.0.0 | Run Mode:{:?}", mode));
     let _ = DEV_MODE.set(matches!(mode, RunMode::Dev | RunMode::Retry(_)));
     check_state(&mode).await;
     match mode {

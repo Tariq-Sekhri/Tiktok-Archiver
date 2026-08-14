@@ -1,5 +1,4 @@
 use crate::db::config::load_config;
-use crate::db::critical_alert::alert_download_unavailable;
 use crate::db::logger::Log;
 use crate::db::{atomic_write_text, ensure_file, state_dir};
 use anyhow::{Context, Error, Result};
@@ -125,15 +124,13 @@ impl Video {
             DownloadStatus::DownloadFailed(n) => DownloadStatus::DownloadFailed(n + 1),
         };
         if let DownloadStatus::DownloadFailed(n) = self.download_status {
-            if n >= MAX_DOWNLOAD_FAILURES {
-                self.source_available = false;
-                let message = format!(
-                    "Video {} from @{} failed to download {} times and has been paused.\n\nLast browser download error:\n{:#}\n\nSee state/error.log. Re-enable it after fixing the source/session issue.",
-                    self.id, self.username, n, e
-                );
-                Log::error(message.clone());
-                alert_download_unavailable(&message);
-            }
+            // A SnapTik handoff can fail transiently even when the creator post
+            // is still available. Keep it eligible for a later monitored retry
+            // instead of treating that source failure as a missing TikTok post.
+            Log::error(format!(
+                "Video {} from @{} has {} SnapTik download failure(s); it remains retryable: {e:#}",
+                self.id, self.username, n
+            ));
         }
     }
 

@@ -27,7 +27,7 @@ fn print_usage_and_exit() -> ! {
         "  login   = explicitly run login flow (for switching accounts or refreshing cookies)"
     );
     eprintln!("  dev     = default mode with visible browser and verbose console tracing");
-    eprintln!("  retry <video_id>... = retry exact videos once through the visible browser");
+    eprintln!("  retry <video_id>... = retry exact videos once through SnapTik");
     process::exit(1);
 }
 //v1
@@ -41,7 +41,11 @@ fn parse_args() -> RunMode {
                 let ids = args
                     .iter()
                     .skip(2)
-                    .map(|value| value.parse::<i64>().unwrap_or_else(|_| print_usage_and_exit()))
+                    .map(|value| {
+                        value
+                            .parse::<i64>()
+                            .unwrap_or_else(|_| print_usage_and_exit())
+                    })
                     .collect::<Vec<_>>();
                 if ids.is_empty() {
                     print_usage_and_exit();
@@ -84,7 +88,8 @@ async fn main() {
             let msg = format!("Error logging in: {}", e);
             Log::critical_fail(msg.clone());
         }),
-        RunMode::Default | RunMode::Dev => default_loop().await,
+        RunMode::Default => default_loop().await,
+        RunMode::Dev => default_loop().await,
         RunMode::Retry(ids) => retry_videos(&ids).unwrap_or_else(|e| {
             Log::critical_fail(format!("Targeted browser retry failed: {e:#}"));
         }),

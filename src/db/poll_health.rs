@@ -84,7 +84,9 @@ pub fn handle_poll_cycle_errors(errors: &[String]) {
                     "port exhaustion: killed {killed} stale Chrome process(es); failure streak reset"
                 ));
             }
-            Err(e) => Log::error(format!("port exhaustion: failed to kill stale Chrome: {e:#}")),
+            Err(e) => Log::error(format!(
+                "port exhaustion: failed to kill stale Chrome: {e:#}"
+            )),
         }
         reset_poll_failures();
         return;

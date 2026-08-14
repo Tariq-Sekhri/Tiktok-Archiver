@@ -1,9 +1,9 @@
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
-use std::process::Command;
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
+use std::path::PathBuf;
+use std::process::Command;
 
 use crate::db::{atomic_write_text, ensure_file, state_dir};
 
@@ -43,7 +43,14 @@ fn kill_archiver_owned_chrome() -> Result<usize> {
     let profile = state_dir().join("tiktok_profile");
     let script = "$profile=$env:TTA_ARCHIVER_PROFILE; Get-CimInstance Win32_Process | Where-Object { $_.Name -ieq 'chrome.exe' -and $_.CommandLine -and $_.CommandLine.Contains($profile) } | Select-Object -ExpandProperty ProcessId";
     let mut output_cmd = Command::new("powershell.exe");
-    output_cmd.args(["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", script]);
+    output_cmd.args([
+        "-NoProfile",
+        "-NonInteractive",
+        "-WindowStyle",
+        "Hidden",
+        "-Command",
+        script,
+    ]);
     output_cmd.env("TTA_ARCHIVER_PROFILE", profile.as_os_str());
     output_cmd.creation_flags(0x08000000);
     let output = output_cmd

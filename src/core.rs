@@ -115,7 +115,9 @@ async fn main_loop(usernames: Vec<String>, config: Config) -> Result<(), Vec<Str
                 Log::console(format!("Favorites — failed: {e:#}"));
                 errors.push(detail.clone());
                 if is_browser_restart_error(&detail) {
-                    Log::console("TikTok login screen detected; restarting browser session".to_string());
+                    Log::console(
+                        "TikTok login screen detected; restarting browser session".to_string(),
+                    );
                     return Err(errors);
                 }
                 if is_tiktok_slow_down_error(&detail) {
@@ -136,7 +138,7 @@ async fn main_loop(usernames: Vec<String>, config: Config) -> Result<(), Vec<Str
             ));
             if favorites_ready {
                 Log::console("Downloading Favorites".to_string());
-                if let Err(e) = download_pending_for_source(&session, &mut seen, "favorite") {
+                if let Err(e) = download_pending_for_source(&mut seen, "favorite") {
                     let detail = format!("favorites browser download failed: {e:#}");
                     Log::error(detail.clone());
                     errors.push(detail);
@@ -164,7 +166,9 @@ async fn main_loop(usernames: Vec<String>, config: Config) -> Result<(), Vec<Str
                     Log::console(format!("@{username} — failed: {e:#}"));
                     errors.push(detail.clone());
                     if is_browser_restart_error(&detail) {
-                        Log::console("TikTok login screen detected; restarting browser session".to_string());
+                        Log::console(
+                            "TikTok login screen detected; restarting browser session".to_string(),
+                        );
                         return Err(errors);
                     }
                     if is_tiktok_slow_down_error(&detail) {
@@ -189,7 +193,7 @@ async fn main_loop(usernames: Vec<String>, config: Config) -> Result<(), Vec<Str
                 ));
                 if profile_ready {
                     Log::console(format!("Downloading @{username}"));
-                    if let Err(e) = download_pending_for_source(&session, &mut seen, username) {
+                    if let Err(e) = download_pending_for_source(&mut seen, username) {
                         let detail = format!("@{username} browser download failed: {e:#}");
                         Log::error(detail.clone());
                         errors.push(detail);
@@ -225,7 +229,9 @@ async fn main_loop(usernames: Vec<String>, config: Config) -> Result<(), Vec<Str
                     Log::console(format!("@{username} â€” profile open failed: {e:#}"));
                     errors.push(detail.clone());
                     if is_browser_restart_error(&detail) {
-                        Log::console("TikTok login screen detected; restarting browser session".to_string());
+                        Log::console(
+                            "TikTok login screen detected; restarting browser session".to_string(),
+                        );
                         return Err(errors);
                     }
                     if is_tiktok_slow_down_error(&detail) {
@@ -239,7 +245,7 @@ async fn main_loop(usernames: Vec<String>, config: Config) -> Result<(), Vec<Str
                     }
                     continue;
                 }
-                if let Err(e) = download_pending_for_source(&session, &mut seen, &username) {
+                if let Err(e) = download_pending_for_source(&mut seen, &username) {
                     let detail = format!("@{username} pending browser download failed: {e:#}");
                     Log::error(detail.clone());
                     errors.push(detail);
@@ -341,13 +347,16 @@ pub async fn default_loop() {
             }
         }
         Log::dev_timing("poll_cycle", cycle_start);
-        timeout(if restart_browser_now { 0 } else { 5 * 60 }, LogLevel::Console).await;
+        timeout(
+            if restart_browser_now { 0 } else { 5 * 60 },
+            LogLevel::Console,
+        )
+        .await;
     }
 }
 
 pub fn retry_videos(ids: &[i64]) -> Result<()> {
     let mut seen = load_all()?;
-    Log::console(format!("Targeted browser retry: {} video(s)", ids.len()));
-    let session = launch_browser_with_cookies("https://www.tiktok.com", false)?;
-    download_selected(&session, &mut seen, ids)
+    Log::console(format!("Targeted SnapTik retry: {} video(s)", ids.len()));
+    download_selected(&mut seen, ids)
 }

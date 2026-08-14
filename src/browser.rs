@@ -170,7 +170,7 @@ impl BrowserSession {
         video_url: &str,
         video_id: i64,
         stay_on_current_grid: bool,
-    ) -> Result<Vec<VideoCandidate>> {
+    ) -> Result<(Vec<VideoCandidate>, Option<u64>)> {
         const HANDLER_NAME: &str = "tta-exact-click-video-candidates";
         const PLAYBACK_WAIT: Duration = Duration::from_secs(6);
         let tab = self.tab()?;
@@ -193,7 +193,7 @@ impl BrowserSession {
         dump_html_if_dev(self, &format!("video-{video_id}-profile-ready"));
         let id_text = serde_json::to_string(&video_id.to_string())?;
         let find_script = format!(
-            r#"Array.from(document.querySelectorAll('a[href*="/video/"]')).some(a => a.href.includes('/video/' + {id_text}))"#
+            r#"Array.from(document.querySelectorAll('[data-e2e="user-post-item"] a[href*="/video/"]')).some(a => a.href.includes('/video/' + {id_text}))"#
         );
         let mut pass = 0u32;
         loop {
@@ -265,9 +265,9 @@ impl BrowserSession {
             }),
         )?;
 
-        let capture_result = (|| -> Result<Vec<VideoCandidate>> {
+        let capture_result = (|| -> Result<(Vec<VideoCandidate>, Option<u64>)> {
             let click_script = format!(
-                r#"(() => {{ const a = Array.from(document.querySelectorAll('a[href*="/video/"]')).find(a => a.href.includes('/video/' + {id_text})); if (!a) return false; a.click(); return true; }})()"#
+                r#"(() => {{ const a = Array.from(document.querySelectorAll('[data-e2e="user-post-item"] a[href*="/video/"]')).find(a => a.href.includes('/video/' + {id_text})); if (!a) return false; a.click(); return true; }})()"#
             );
             let clicked = tab
                 .evaluate(&click_script, true)?
@@ -304,6 +304,35 @@ impl BrowserSession {
             dump_html_if_dev(self, &format!("video-{video_id}-playback-started"));
             std::thread::sleep(PLAYBACK_WAIT);
 
+            // TikTok often withholds post rendition data from page HTML. Probe
+            // the post-detail endpoint from the live authenticated page so a
+            // quality-aware downloader can discover alternate streams when the
+            // browser's normal playback request is capped.
+            let detail_url = format!("/api/item/detail/?itemId={video_id}");
+            let detail_probe = tab.evaluate(
+                &format!(
+                    r#"(async () => {{ const response = await fetch({detail_url:?}); const text = await response.text(); return {{ status: response.status, bytes: text.length, bitrate: text.includes('bitrateInfo'), play: text.includes('playAddr'), download: text.includes('downloadAddr') }}; }})()"#
+                ),
+                true,
+            );
+            match detail_probe {
+                Ok(result) => Log::dev(format!(
+                    "[browser-download] video {video_id}: in-page detail probe={:?}",
+                    result.value
+                )),
+                Err(error) => Log::dev(format!(
+                    "[browser-download] video {video_id}: in-page detail probe failed: {error:#}"
+                )),
+            }
+
+            let expected_duration_ms = tab
+                .evaluate(
+                    "(() => { const video = document.querySelector('video'); return Number.isFinite(video?.duration) ? Math.round(video.duration * 1000) : null; })()",
+                    true,
+                )?
+                .value
+                .and_then(|value| value.as_u64());
+
             let html = tab.get_content()?;
             let mut candidates = exact_video_candidates_from_html(&html, video_id)?;
             let current_sources = tab
@@ -324,13 +353,13 @@ impl BrowserSession {
             if let Ok(network) = observed.lock() {
                 candidates.extend(network.iter().cloned());
             }
-            Ok(candidates)
+            Ok((candidates, expected_duration_ms))
         })();
         let _ = tab.deregister_response_handling(HANDLER_NAME);
         // Keep the creator's grid open for the next queued video.  This avoids a
         // second search for the same creator after every successful card click.
         let close_result = close_video_to_grid(self, username, stay_on_current_grid);
-        let mut candidates = capture_result?;
+        let (mut candidates, expected_duration_ms) = capture_result?;
         close_result.with_context(|| {
             format!("close video {video_id} and return to @{username}'s profile")
         })?;
@@ -350,7 +379,7 @@ impl BrowserSession {
             "[browser-download] video {video_id}: collected {} media candidate(s)",
             candidates.len()
         ));
-        Ok(candidates)
+        Ok((candidates, expected_duration_ms))
     }
 }
 
@@ -368,7 +397,9 @@ pub fn dump_html_if_dev(session: &BrowserSession, action: &str) {
     let html = match tab.get_content() {
         Ok(html) => html,
         Err(error) => {
-            Log::dev(format!("[html-dump] failed {action}: get_content: {error:#}"));
+            Log::dev(format!(
+                "[html-dump] failed {action}: get_content: {error:#}"
+            ));
             return;
         }
     };
@@ -414,15 +445,47 @@ fn normalized_tiktok_username(username: &str) -> Result<&str> {
 }
 
 fn oldest_loaded_profile_video_id(tab: &Arc<headless_chrome::Tab>) -> Result<Option<i64>> {
-    // TikTok IDs exceed JavaScript's safe-integer range.  The DevTools
-    // evaluate result has also proven unreliable for those strings, whereas
-    // the rendered HTML preserves each href verbatim.
-    let html = tab.get_content().context("read profile HTML for video IDs")?;
-    let href_re = Regex::new(r#"href=["'][^"']*/video/(\d+)"#)?;
-    Ok(href_re
-        .captures_iter(&html)
-        .filter_map(|capture| capture.get(1)?.as_str().parse::<i64>().ok())
-        .min())
+    // Restrict to creator-grid cards and omit pinned posts. A pinned older
+    // post is not scroll progress and must never make us conclude the target
+    // has been passed before lazy loading reaches it.
+    let value = tab
+        .evaluate(
+            r#"Array.from(document.querySelectorAll('[data-e2e="user-post-item"]')).map(item => {
+                const href = item.querySelector('a[href*="/video/"]')?.href || '';
+                const match = href.match(/\/video\/(\d+)/);
+                return match ? { id: match[1], pinned: !!item.querySelector('[data-e2e="video-card-badge"]') } : null;
+            }).filter(Boolean)"#,
+            true,
+        )?
+        .value
+        .and_then(|value| value.as_array().cloned())
+        .unwrap_or_default();
+    let mut normal_ids = Vec::new();
+    let mut all_ids = Vec::new();
+    for item in value {
+        let Some(object) = item.as_object() else {
+            continue;
+        };
+        let Some(id) = object
+            .get("id")
+            .and_then(|value| value.as_str())
+            .and_then(|id| id.parse::<i64>().ok())
+        else {
+            continue;
+        };
+        if !object
+            .get("pinned")
+            .and_then(|value| value.as_bool())
+            .unwrap_or(false)
+        {
+            normal_ids.push(id);
+        }
+        all_ids.push(id);
+    }
+    Ok(normal_ids
+        .into_iter()
+        .min()
+        .or_else(|| all_ids.into_iter().min()))
 }
 
 fn profile_scroll_position(tab: &Arc<headless_chrome::Tab>) -> Result<i64> {
@@ -464,7 +527,11 @@ fn close_video_to_grid(
         return Ok(());
     }
 
-    let grid_label = if is_favorites_grid { "favorites" } else { username };
+    let grid_label = if is_favorites_grid {
+        "favorites"
+    } else {
+        username
+    };
     Log::dev(format!("[{grid_label}] closing video with the top-left X"));
     dump_html_if_dev(session, &format!("grid-{grid_label}-before-video-close"));
     let clicked_close = tab
@@ -487,7 +554,10 @@ fn close_video_to_grid(
     if !clicked_close {
         return Err(anyhow!("top-left video close button was not available"));
     }
-    dump_html_if_dev(session, &format!("grid-{grid_label}-after-video-close-click"));
+    dump_html_if_dev(
+        session,
+        &format!("grid-{grid_label}-after-video-close-click"),
+    );
 
     let deadline = Instant::now() + CLOSE_WAIT;
     while Instant::now() < deadline {
@@ -612,7 +682,10 @@ pub fn navigate_to_profile_via_search(session: &BrowserSession, username: &str) 
         ));
     }
     Log::dev(format!("[@{username}] clicked the first exact user result"));
-    dump_html_if_dev(session, &format!("profile-{username}-search-result-clicked"));
+    dump_html_if_dev(
+        session,
+        &format!("profile-{username}-search-result-clicked"),
+    );
 
     let profile_ready_script = format!(
         "location.pathname.toLowerCase() === {}.toLowerCase()",
@@ -788,26 +861,96 @@ pub fn is_headless() -> bool {
 
 //v1
 pub fn navigate_to_fav(session: &BrowserSession) -> Result<()> {
+    // TikTok can leave the Home feed painted for several seconds after the Profile
+    // link accepts the click.  Do not treat the presence of the link as proof that
+    // the profile route (and consequently the Favorites tab) is ready.
+    const PROFILE_ROUTE_WAIT: Duration = Duration::from_secs(75);
+    const FAVORITES_TAB_WAIT: Duration = Duration::from_secs(75);
+    const FAVORITES_VIDEOS_WAIT: Duration = Duration::from_secs(45);
+
     let t0 = Instant::now();
+    let tab = session.tab()?;
+    // A ready browser session does not mean TikTok's navigation has hydrated.
+    // Settle briefly, then wait for the Profile control before reading its href.
+    std::thread::sleep(Duration::from_secs(3));
+    let profile_link = tab
+        .wait_for_element_with_custom_timeout(r#"[data-e2e="nav-profile"]"#, PROFILE_ROUTE_WAIT)
+        .context("wait for nav-profile")?;
+    let profile_path = tab
+        .evaluate(
+            r#"(() => {
+                const link = document.querySelector('[data-e2e="nav-profile"]');
+                return link ? new URL(link.href, location.origin).pathname : null;
+            })()"#,
+            true,
+        )?
+        .value
+        .and_then(|value| value.as_str().map(str::to_owned))
+        .ok_or_else(|| anyhow!("Favorites navigation could not find the Profile link"))?;
+    let profile_path_json = serde_json::to_string(&profile_path)?;
+
     Log::dev("[fav] opening profile".to_string());
-    session
-        .tab()?
-        .wait_for_element(r#"[data-e2e="nav-profile"]"#)
-        .context("wait for nav-profile")?
-        .click()
-        .context("click nav-profile")?;
+    profile_link.click().context("click nav-profile")?;
     dump_html_if_dev(session, "favorites-profile-clicked");
+
+    let profile_deadline = Instant::now() + PROFILE_ROUTE_WAIT;
+    let mut profile_opened = false;
+    while Instant::now() < profile_deadline {
+        profile_opened = tab
+            .evaluate(
+                &format!(
+                    "location.pathname.toLowerCase() === {}.toLowerCase()",
+                    profile_path_json
+                ),
+                true,
+            )?
+            .value
+            .and_then(|value| value.as_bool())
+            .unwrap_or(false);
+        if profile_opened {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
+    if !profile_opened {
+        return Err(anyhow!(
+            "Profile was clicked for Favorites, but its page did not open within {}s (expected {profile_path}, current URL: {})",
+            PROFILE_ROUTE_WAIT.as_secs(),
+            tab.get_url()
+        ));
+    }
+
     Log::dev("[fav] opening favorites tab".to_string());
-    session
-        .tab()?
-        .wait_for_xpath(r#"//span[text()="Favorites"]/ancestor::p[@role="tab"]"#)
-        .context("wait for Favorites tab")?
-        .click()
-        .context("click Favorites tab")?;
+    let favorites_tab_script = r#"(() => {
+        const tab = Array.from(document.querySelectorAll('p[role="tab"]')).find(tab =>
+            tab.textContent && tab.textContent.trim() === 'Favorites' && tab.getClientRects().length > 0
+        );
+        if (!tab) return false;
+        tab.click();
+        return true;
+    })()"#;
+    let favorites_deadline = Instant::now() + FAVORITES_TAB_WAIT;
+    let mut favorites_clicked = false;
+    while Instant::now() < favorites_deadline {
+        favorites_clicked = tab
+            .evaluate(favorites_tab_script, true)
+            .context("find and click Favorites tab")?
+            .value
+            .and_then(|value| value.as_bool())
+            .unwrap_or(false);
+        if favorites_clicked {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
+    if !favorites_clicked {
+        return Err(anyhow!(
+            "profile opened for Favorites, but the Favorites tab did not become available within {}s",
+            FAVORITES_TAB_WAIT.as_secs()
+        ));
+    }
     dump_html_if_dev(session, "favorites-tab-clicked");
-    session
-        .tab()?
-        .wait_for_element_with_custom_timeout("a[href*=\"/video/\"]", Duration::from_secs(20))
+    tab.wait_for_element_with_custom_timeout("a[href*=\"/video/\"]", FAVORITES_VIDEOS_WAIT)
         .context("wait for Favorites video cards after click")?;
     dump_html_if_dev(session, "favorites-videos-ready");
     Log::dev("[fav] favorites page ready".to_string());
@@ -1212,6 +1355,10 @@ fn tiktok_profile_path() -> PathBuf {
     state_dir().join("tiktok_profile")
 }
 
+fn snaptik_profile_path() -> PathBuf {
+    state_dir().join("snaptik_downloader_profile")
+}
+
 fn resolve_chrome_path() -> Result<PathBuf> {
     headless_chrome::browser::default_executable()
         .map_err(|e| anyhow!("Chrome binary not found: {e}"))
@@ -1348,6 +1495,42 @@ pub fn launch_browser_with_cookies(url: &str, headless: bool) -> Result<BrowserS
     }
 
     Log::info("browser session ready: reason=poll".to_string());
+    Ok(BrowserSession {
+        tab: Some(tab),
+        browser: Some(logged_browser),
+    })
+}
+
+/// A deliberately separate, cookie-free headless browser for SnapTik.  The
+/// authenticated TikTok browser remains open for discovery while this one
+/// follows SnapTik's public HD download flow.
+pub fn launch_snaptik_downloader(headless: bool) -> Result<BrowserSession> {
+    const SNAPTIK_URL: &str = "https://snaptik.app/en3";
+    let profile_path = snaptik_profile_path();
+    fs::create_dir_all(&profile_path)?;
+    let launch_opts = build_launch_options(headless, Some(profile_path.clone()))?;
+    let logged_browser = LoggedBrowser::launch(
+        launch_opts,
+        headless,
+        profile_path.display().to_string(),
+        "snaptik-downloader",
+        SNAPTIK_URL,
+    )?;
+    let tab = logged_browser
+        .inner()
+        .new_tab()
+        .context("open SnapTik downloader tab")?;
+    tab.set_user_agent(
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+        Some("en-US,en;q=0.9"),
+        None,
+    )?;
+    tab.navigate_to(SNAPTIK_URL).context("open SnapTik")?;
+    tab.wait_for_element_with_custom_timeout("body", Duration::from_secs(30))
+        .context("wait for SnapTik")?;
+    Log::info(format!(
+        "browser session ready: reason=snaptik-downloader headless={headless}"
+    ));
     Ok(BrowserSession {
         tab: Some(tab),
         browser: Some(logged_browser),

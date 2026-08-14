@@ -1,10 +1,9 @@
-use std::fs;
-use std::env;
-use std::path::{Path, PathBuf};
-use crate::db::{ensure_file};
+use crate::db::ensure_file;
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
-
+use std::env;
+use std::fs;
+use std::path::{Path, PathBuf};
 
 #[derive(Serialize, Deserialize)]
 pub struct Config {
@@ -20,13 +19,11 @@ fn default_poll_accounts() -> bool {
     true
 }
 
-pub fn load_config()->Result<Config>{
+pub fn load_config() -> Result<Config> {
     let path = config_file()?;
     let file = fs::File::open(&path)?;
     Ok(serde_yaml::from_reader(&file)?)
 }
-
-
 
 fn config_file() -> Result<PathBuf> {
     let dir = if cfg!(debug_assertions) {
@@ -42,12 +39,15 @@ fn config_file() -> Result<PathBuf> {
     Ok(path)
 }
 
-
 pub fn is_tracked(entry: &str) -> bool {
     let entry = entry.trim();
     !entry.ends_with(":false")
 }
 
-pub fn load_tracked_accounts()->Result<Vec<String>>{
-    Ok(load_config()?.accounts.into_iter().filter(|acc| is_tracked(acc)).collect())
+pub fn load_tracked_accounts() -> Result<Vec<String>> {
+    Ok(load_config()?
+        .accounts
+        .into_iter()
+        .filter(|acc| is_tracked(acc))
+        .collect())
 }

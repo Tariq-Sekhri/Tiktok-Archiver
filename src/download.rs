@@ -126,7 +126,7 @@ fn run_download_queue(
                 ));
             }
             Err(error) => {
-                if is_missing_profile_card_error(&error) {
+                let (failures, is_pending) = if is_missing_profile_card_error(&error) {
                     let entry = &mut seen_vids.get_mut(source_key).expect("source key exists")
                         [*video_index];
                     let failures = entry.video_not_found_on_profile();
@@ -134,18 +134,28 @@ fn run_download_queue(
                         "Video {} was not present on @{}'s loaded profile; recorded non-blocking failure {failures}",
                         snapshot.id, snapshot.username
                     ));
+                    (failures, entry.is_pending())
                 } else {
-                    seen_vids.get_mut(source_key).expect("source key exists")[*video_index]
-                        .download_failed(&error);
-                }
+                    let entry = &mut seen_vids.get_mut(source_key).expect("source key exists")
+                        [*video_index];
+                    let failures = entry.download_failed(&error);
+                    (failures, entry.is_pending())
+                };
                 Log::error(format!(
                     "browser download {} failed: {error:#}",
                     snapshot.id
                 ));
-                Log::console(format!(
-                    "Video {} — browser download failed; it will retry next cycle",
-                    snapshot.id
-                ));
+                if is_pending {
+                    Log::console(format!(
+                        "Video {} — browser download failed (attempt {}/{}); it will retry next cycle: {error:#}",
+                        snapshot.id, failures, crate::db::video::MAX_DOWNLOAD_FAILURES
+                    ));
+                } else {
+                    Log::console(format!(
+                        "Video {} — failed to download after {} attempts: {error:#}",
+                        snapshot.id, crate::db::video::MAX_DOWNLOAD_FAILURES
+                    ));
+                }
             }
         }
 

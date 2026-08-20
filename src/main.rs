@@ -8,7 +8,7 @@ mod download;
 use crate::core::{default_loop, retry_videos};
 use crate::db::check_state;
 use crate::db::logger::Log;
-use crate::discover::login;
+use crate::discover::{login, reset_favorite_cache};
 use std::sync::OnceLock;
 use std::{env, process};
 
@@ -19,6 +19,7 @@ pub enum RunMode {
     Default,
     Dev,
     Retry(Vec<i64>),
+    RecheckFavorites(Vec<i64>),
 }
 //v1
 fn print_usage_and_exit() -> ! {
@@ -26,6 +27,7 @@ fn print_usage_and_exit() -> ! {
     eprintln!(
         "  login   = explicitly run login flow (for switching accounts or refreshing cookies)"
     );
+    eprintln!("  recheck-favorites <video_id>... = remove only those Favorites cache records");
     eprintln!("  dev     = default mode with visible browser and verbose console tracing");
     eprintln!("  retry <video_id>... = retry exact videos once through SnapTik");
     process::exit(1);
@@ -51,6 +53,21 @@ fn parse_args() -> RunMode {
                     print_usage_and_exit();
                 }
                 RunMode::Retry(ids)
+            }
+            "recheck-favorites" => {
+                let ids = args
+                    .iter()
+                    .skip(2)
+                    .map(|value| {
+                        value
+                            .parse::<i64>()
+                            .unwrap_or_else(|_| print_usage_and_exit())
+                    })
+                    .collect::<Vec<_>>();
+                if ids.is_empty() {
+                    print_usage_and_exit();
+                }
+                RunMode::RecheckFavorites(ids)
             }
             _ => print_usage_and_exit(),
         }
@@ -93,5 +110,10 @@ async fn main() {
         RunMode::Retry(ids) => retry_videos(&ids).unwrap_or_else(|e| {
             Log::critical_fail(format!("Targeted browser retry failed: {e:#}"));
         }),
+        RunMode::RecheckFavorites(ids) => {
+            reset_favorite_cache(&ids).unwrap_or_else(|e| {
+                Log::critical_fail(format!("Favorites cache reset failed: {e:#}"));
+            });
+        }
     }
 }

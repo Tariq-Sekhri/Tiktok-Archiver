@@ -59,7 +59,7 @@ where
     }
 }
 pub const VIDEO_EXT: &str = "mp4";
-const MAX_DOWNLOAD_FAILURES: u8 = 2;
+pub const MAX_DOWNLOAD_FAILURES: u8 = 5;
 
 #[derive(Serialize, Deserialize, Debug, PartialEq, Clone)]
 pub struct Video {
@@ -114,24 +114,31 @@ impl Video {
             .join(folder)
             .join(format!("{}.{}", self.id, VIDEO_EXT)))
     }
-    pub fn download_failed(&mut self, e: &Error) {
+    pub fn download_failed(&mut self, e: &Error) -> u8 {
         self.browser_download_attempted = true;
-        self.download_status = match self.download_status {
+        let failures = match self.download_status {
             DownloadStatus::Downloaded => {
-                Log::critical_fail("download failed on a video already download??".to_string())
+                Log::critical_fail("download failed on a video already download??".to_string());
             }
-            DownloadStatus::NotDownloaded => DownloadStatus::DownloadFailed(1),
-            DownloadStatus::DownloadFailed(n) => DownloadStatus::DownloadFailed(n + 1),
+            DownloadStatus::NotDownloaded => 1,
+            DownloadStatus::DownloadFailed(n) => n.saturating_add(1),
         };
-        if let DownloadStatus::DownloadFailed(n) = self.download_status {
+        self.download_status = DownloadStatus::DownloadFailed(failures);
+        if failures < MAX_DOWNLOAD_FAILURES {
             // A SnapTik handoff can fail transiently even when the creator post
             // is still available. Keep it eligible for a later monitored retry
             // instead of treating that source failure as a missing TikTok post.
             Log::error(format!(
                 "Video {} from @{} has {} SnapTik download failure(s); it remains retryable: {e:#}",
-                self.id, self.username, n
+                self.id, self.username, failures
+            ));
+        } else {
+            Log::error(format!(
+                "Video {} from @{} has reached maximum download failures ({}/{MAX_DOWNLOAD_FAILURES}): {e:#}",
+                self.id, self.username, failures
             ));
         }
+        failures
     }
 
     pub fn video_not_found_on_profile(&mut self) -> u8 {

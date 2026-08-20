@@ -864,6 +864,7 @@ pub fn navigate_to_fav(session: &BrowserSession) -> Result<()> {
     // TikTok can leave the Home feed painted for several seconds after the Profile
     // link accepts the click.  Do not treat the presence of the link as proof that
     // the profile route (and consequently the Favorites tab) is ready.
+    const PROFILE_CONTROL_SETTLE: Duration = Duration::from_secs(10);
     const PROFILE_ROUTE_WAIT: Duration = Duration::from_secs(75);
     const FAVORITES_TAB_WAIT: Duration = Duration::from_secs(75);
     const FAVORITES_VIDEOS_WAIT: Duration = Duration::from_secs(45);
@@ -871,8 +872,8 @@ pub fn navigate_to_fav(session: &BrowserSession) -> Result<()> {
     let t0 = Instant::now();
     let tab = session.tab()?;
     // A ready browser session does not mean TikTok's navigation has hydrated.
-    // Settle briefly, then wait for the Profile control before reading its href.
-    std::thread::sleep(Duration::from_secs(3));
+    // Settle before waiting for the Profile control and reading its href.
+    std::thread::sleep(PROFILE_CONTROL_SETTLE);
     let profile_link = tab
         .wait_for_element_with_custom_timeout(r#"[data-e2e="nav-profile"]"#, PROFILE_ROUTE_WAIT)
         .context("wait for nav-profile")?;
@@ -888,8 +889,14 @@ pub fn navigate_to_fav(session: &BrowserSession) -> Result<()> {
         .and_then(|value| value.as_str().map(str::to_owned))
         .ok_or_else(|| anyhow!("Favorites navigation could not find the Profile link"))?;
     let profile_path_json = serde_json::to_string(&profile_path)?;
+    let profile_url = format!("https://www.tiktok.com{profile_path}");
+    let profile_name = profile_path.strip_prefix("/@").unwrap_or(&profile_path);
 
-    Log::dev("[fav] opening profile".to_string());
+    Log::info(format!(
+        "[fav] signed-in profile: name=@{profile_name} url={profile_url}"
+    ));
+
+    Log::dev(format!("[fav] opening profile: @{profile_name} ({profile_url})"));
     profile_link.click().context("click nav-profile")?;
     dump_html_if_dev(session, "favorites-profile-clicked");
 
@@ -913,11 +920,39 @@ pub fn navigate_to_fav(session: &BrowserSession) -> Result<()> {
         std::thread::sleep(Duration::from_millis(250));
     }
     if !profile_opened {
-        return Err(anyhow!(
-            "Profile was clicked for Favorites, but its page did not open within {}s (expected {profile_path}, current URL: {})",
-            PROFILE_ROUTE_WAIT.as_secs(),
-            tab.get_url()
+        let current_url = tab.get_url();
+        Log::info(format!(
+            "[fav] Profile click did not navigate within {}s; directly opening @{profile_name} at {profile_url} (current URL: {current_url})",
+            PROFILE_ROUTE_WAIT.as_secs()
         ));
+        tab.navigate_to(&profile_url)
+            .with_context(|| format!("directly open signed-in Favorites profile @{profile_name}"))?;
+
+        let direct_deadline = Instant::now() + PROFILE_ROUTE_WAIT;
+        while Instant::now() < direct_deadline {
+            profile_opened = tab
+                .evaluate(
+                    &format!(
+                        "location.pathname.toLowerCase() === {}.toLowerCase()",
+                        profile_path_json
+                    ),
+                    true,
+                )?
+                .value
+                .and_then(|value| value.as_bool())
+                .unwrap_or(false);
+            if profile_opened {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(250));
+        }
+        if !profile_opened {
+            return Err(anyhow!(
+                "Profile click and direct navigation for Favorites did not open @{profile_name} within {}s each (expected {profile_path}, current URL: {})",
+                PROFILE_ROUTE_WAIT.as_secs(),
+                tab.get_url()
+            ));
+        }
     }
 
     Log::dev("[fav] opening favorites tab".to_string());

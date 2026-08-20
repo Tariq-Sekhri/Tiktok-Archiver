@@ -107,6 +107,7 @@ pub async fn check_state(mode: &RunMode) {
                 }
             }
         }
+        RunMode::RecheckFavorites(_) => {}
     }
 }
 

@@ -1,5 +1,5 @@
 use crate::browser::{launch_browser_without_cookies, navigate_to_fav};
-use crate::db::video::{append_videos, save_all};
+use crate::db::video::{append_videos, load_all, save_all};
 use crate::{
     browser::{
         clear_tiktok_profile, click_refresh_if_present, cookie_params_have_session,
@@ -74,6 +74,24 @@ pub fn scrolls_per_pass(pass: u32) -> u32 {
             (v.round() as u32).clamp(30, CAP)
         }
     }
+}
+
+/// Removes selected IDs from the Favorites cache without touching downloaded
+/// media.  The next normal poll must see those cards on TikTok again, allowing
+/// the ordinary download/hardlink flow to handle them.
+pub fn reset_favorite_cache(ids: &[i64]) -> Result<usize> {
+    let mut seen = load_all()?;
+    let requested: HashSet<i64> = ids.iter().copied().collect();
+    let favorites = seen.entry("favorite".to_string()).or_default();
+    let before = favorites.len();
+    favorites.retain(|video| !requested.contains(&video.id));
+    let removed = before - favorites.len();
+    save_all(&seen)?;
+    Log::info(format!(
+        "Favorites cache reset for {} requested ID(s); removed {removed} cached favorite record(s)",
+        requested.len()
+    ));
+    Ok(removed)
 }
 
 pub fn fetch_new_fav(
@@ -169,10 +187,28 @@ pub fn scroll_while_new_video(
     existing_ids: &mut HashSet<i64>,
     is_fav: bool,
 ) -> Result<Vec<Video>> {
+    // Favorites are not reliably ordered newest-first.  Once the first viewport
+    // consists entirely of cached cards, continue through a few more viewport
+    // loads before deciding there is nothing new.  Profiles retain their
+    // ordered-grid early exit so ordinary account polls stay lightweight.
+    const FAVORITE_KNOWN_ONLY_PASS_LIMIT: u32 = 5;
+    // Never let a Favorites poll inherit the exponentially growing profile
+    // scroll budget. TikTok's favorites grid is intentionally sampled across
+    // polls so one recheck cannot turn into hundreds of rapid scrolls.
+    const FAVORITE_PASS_LIMIT: u32 = 12;
+    const FAVORITE_SCROLLS_PER_PASS: u32 = 12;
     let label = if is_fav { "fav" } else { "profile" };
     let mut pass = 0u32;
+    let mut known_only_passes = 0u32;
     let mut new_vids: Vec<Video> = vec![];
     loop {
+        if is_fav && pass >= FAVORITE_PASS_LIMIT {
+            Log::dev(format!(
+                "[scroll/fav] reached bounded {FAVORITE_PASS_LIMIT}-pass scan limit ({} total new)",
+                new_vids.len()
+            ));
+            break;
+        }
         pass += 1;
         let pass_start = Instant::now();
         Log::dev(format!("[scroll/{label}] pass {pass}: reading page HTML"));
@@ -194,6 +230,14 @@ pub fn scroll_while_new_video(
             new_vids.push(vid.to_owned());
         }
         if new_count == 0 {
+            if is_fav && known_only_passes < FAVORITE_KNOWN_ONLY_PASS_LIMIT {
+                known_only_passes += 1;
+                Log::dev(format!(
+                    "[scroll/fav] pass {pass}: only known cards; continuing {known_only_passes}/{FAVORITE_KNOWN_ONLY_PASS_LIMIT} before stopping"
+                ));
+                scroll_x_times(1, session)?;
+                continue;
+            }
             Log::dev(format!(
                 "[scroll/{label}] pass {pass}: no new items, done ({}ms, {} total new)",
                 pass_start.elapsed().as_millis(),
@@ -201,7 +245,11 @@ pub fn scroll_while_new_video(
             ));
             break;
         }
-        let scroll_amount = scrolls_per_pass(pass);
+        let scroll_amount = if is_fav {
+            FAVORITE_SCROLLS_PER_PASS
+        } else {
+            scrolls_per_pass(pass)
+        };
         Log::dev(format!(
             "[scroll/{label}] pass {pass}: {new_count} new, scrolling {scroll_amount}x ({}ms parse)",
             pass_start.elapsed().as_millis()

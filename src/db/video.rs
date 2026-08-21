@@ -7,7 +7,8 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::{
     collections::{HashMap, HashSet},
     fs,
-    path::PathBuf,
+    io::Read,
+    path::{Path, PathBuf},
 };
 
 #[derive(Serialize, Deserialize, Debug, PartialEq, Clone, Copy)]
@@ -61,6 +62,12 @@ where
 pub const VIDEO_EXT: &str = "mp4";
 pub const MAX_DOWNLOAD_FAILURES: u8 = 5;
 
+#[derive(Serialize, Deserialize, Debug, PartialEq, Clone, Copy)]
+pub struct VideoResolution {
+    pub width: u16,
+    pub height: u16,
+}
+
 #[derive(Serialize, Deserialize, Debug, PartialEq, Clone)]
 pub struct Video {
     pub url: String,
@@ -73,6 +80,8 @@ pub struct Video {
     pub source_available: bool,
     #[serde(default)]
     pub browser_download_attempted: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolution: Option<VideoResolution>,
     #[serde(
         serialize_with = "serialize_download_date",
         deserialize_with = "deserialize_download_date"
@@ -93,8 +102,16 @@ impl Video {
             download_status: DownloadStatus::NotDownloaded,
             source_available: true,
             browser_download_attempted: false,
+            resolution: None,
             download_date: None,
         }
+    }
+
+    pub fn record_file_resolution(&mut self) -> Result<()> {
+        let path = self.file_path()?;
+        self.resolution =
+            mp4_dimensions(&path)?.map(|(width, height)| VideoResolution { width, height });
+        Ok(())
     }
     pub fn is_pending(&self) -> bool {
         if !self.source_available {
@@ -154,6 +171,29 @@ impl Video {
         self.source_available = false;
         failures
     }
+}
+
+/// Extract dimensions from ISO-BMFF AVC/HEVC visual sample entries without a
+/// separate ffprobe dependency. Only the first 2 MiB is read because MP4
+/// metadata is normally at the front and state updates must stay lightweight.
+pub fn mp4_dimensions(path: &Path) -> Result<Option<(u16, u16)>> {
+    const MAX_METADATA_BYTES: u64 = 2 * 1024 * 1024;
+    let file = fs::File::open(path).context("open MP4 video dimensions")?;
+    let mut bytes = Vec::new();
+    file.take(MAX_METADATA_BYTES)
+        .read_to_end(&mut bytes)
+        .context("read MP4 video dimensions")?;
+    for index in 4..bytes.len().saturating_sub(32) {
+        if !matches!(&bytes[index..index + 4], b"avc1" | b"hvc1" | b"hev1") {
+            continue;
+        }
+        let width = u16::from_be_bytes([bytes[index + 28], bytes[index + 29]]);
+        let height = u16::from_be_bytes([bytes[index + 30], bytes[index + 31]]);
+        if width > 0 && height > 0 {
+            return Ok(Some((width, height)));
+        }
+    }
+    Ok(None)
 }
 
 pub fn videos_file() -> Result<PathBuf> {

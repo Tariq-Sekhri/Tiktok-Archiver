@@ -2,7 +2,7 @@ use crate::browser::{dump_html_if_dev, launch_snaptik_downloader, BrowserSession
 use crate::db::logger::Log;
 use crate::db::video::save_all;
 use crate::db::video::DownloadStatus::Downloaded;
-use crate::db::video::{Video, VIDEO_EXT};
+use crate::db::video::{mp4_dimensions, Video, VIDEO_EXT};
 use anyhow::{anyhow, Context, Result};
 use headless_chrome::protocol::cdp::Page;
 use std::collections::HashMap;
@@ -66,6 +66,7 @@ pub fn download_selected(seen_vids: &mut HashMap<String, Vec<Video>>, ids: &[i64
                     video.download_status = crate::db::video::DownloadStatus::NotDownloaded;
                     video.source_available = true;
                     video.browser_download_attempted = false;
+                    video.resolution = None;
                     video.download_date = None;
                 }
                 queue.push((source, index));
@@ -120,6 +121,7 @@ fn run_download_queue(
                 entry.source_available = true;
                 entry.browser_download_attempted = true;
                 entry.download_date = Some(chrono::Local::now().naive_local());
+                record_resolution(entry);
                 propagate_hardlinks_for_id(seen_vids, snapshot.id)?;
                 Log::info(format!(
                     "Video {} downloaded from authenticated browser session ({}ms)",
@@ -155,7 +157,8 @@ fn run_download_queue(
                 } else {
                     Log::console(format!(
                         "Video {} — failed to download after {} attempts: {error:#}",
-                        snapshot.id, crate::db::video::MAX_DOWNLOAD_FAILURES
+                        snapshot.id,
+                        crate::db::video::MAX_DOWNLOAD_FAILURES
                     ));
                 }
             }
@@ -374,24 +377,6 @@ fn validate_mp4(path: &Path, bytes: u64) -> Result<()> {
     Ok(())
 }
 
-/// Extract dimensions from ISO-BMFF AVC/HEVC visual sample entries.  SnapTik
-/// returns a regular MP4, so this avoids depending on a separately-installed
-/// ffprobe binary just to reject TikTok's 576x1024 browser fallback.
-pub fn mp4_dimensions(path: &Path) -> Result<Option<(u16, u16)>> {
-    let bytes = fs::read(path).context("read MP4 video dimensions")?;
-    for index in 4..bytes.len().saturating_sub(32) {
-        if !matches!(&bytes[index..index + 4], b"avc1" | b"hvc1" | b"hev1") {
-            continue;
-        }
-        let width = u16::from_be_bytes([bytes[index + 28], bytes[index + 29]]);
-        let height = u16::from_be_bytes([bytes[index + 30], bytes[index + 31]]);
-        if width > 0 && height > 0 {
-            return Ok(Some((width, height)));
-        }
-    }
-    Ok(None)
-}
-
 fn looks_like_mp4(header: &[u8]) -> bool {
     header.windows(4).take(32).any(|window| window == b"ftyp")
 }
@@ -468,6 +453,7 @@ fn propagate_hardlinks_for_id(seen_vids: &mut HashMap<String, Vec<Video>>, id: i
                     video.browser_download_attempted = true;
                     video.download_date = Some(chrono::Local::now().naive_local());
                 }
+                record_resolution(video);
                 continue;
             }
             if !video.is_pending() {
@@ -478,9 +464,19 @@ fn propagate_hardlinks_for_id(seen_vids: &mut HashMap<String, Vec<Video>>, id: i
             video.source_available = true;
             video.browser_download_attempted = true;
             video.download_date = Some(chrono::Local::now().naive_local());
+            record_resolution(video);
         }
     }
     Ok(())
+}
+
+fn record_resolution(video: &mut Video) {
+    if let Err(error) = video.record_file_resolution() {
+        Log::error(format!(
+            "Video {} downloaded, but its resolution could not be recorded: {error:#}",
+            video.id
+        ));
+    }
 }
 
 #[cfg(test)]

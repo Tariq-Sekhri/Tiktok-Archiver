@@ -14,6 +14,8 @@ const BETWEEN_VIDEO_DELAY: Duration = Duration::from_secs(12);
 const MIN_VIDEO_BYTES: u64 = 1024;
 const SNAPTIK_REWARDED_WAIT: Duration = Duration::from_secs(16);
 const SNAPTIK_DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(75);
+const MIN_HD_WIDTH: u16 = 720;
+const MIN_HD_HEIGHT: u16 = 1280;
 
 pub fn download_pending_for_source(
     seen_vids: &mut HashMap<String, Vec<Video>>,
@@ -198,10 +200,10 @@ fn download_video_from_browser(snaptik: &BrowserSession, video: &Video) -> Resul
         fs::create_dir_all(parent)?;
     }
 
-    let bytes = download_video_from_snaptik(snaptik, &video.url, video.id, &target, true)
+    let bytes = download_video_from_snaptik(snaptik, &video.url, video.id, &target)
         .with_context(|| format!("SnapTik-only download failed for video {}", video.id))?;
     Log::info(format!(
-        "Video {} downloaded through SnapTik HD browser handoff ({} bytes)",
+        "Video {} downloaded through SnapTik browser handoff ({} bytes)",
         video.id, bytes
     ));
     Ok(())
@@ -215,7 +217,6 @@ fn download_video_from_snaptik(
     video_url: &str,
     video_id: i64,
     target: &Path,
-    enforce_hd_quality: bool,
 ) -> Result<u64> {
     let tab = session.tab()?;
     let download_dir = crate::db::state_dir()
@@ -304,19 +305,20 @@ fn download_video_from_snaptik(
     validate_mp4(&downloaded, bytes)?;
     let (width, height) = mp4_dimensions(&downloaded)?
         .ok_or_else(|| anyhow!("SnapTik MP4 has no readable video dimensions"))?;
-    if enforce_hd_quality && (width.min(height) < 720 || width.max(height) < 1280) {
-        return Err(anyhow!(
-            "SnapTik quality gate rejected {width}x{height}; require at least 720x1280"
-        ));
-    }
+    let low_quality = width.min(height) < MIN_HD_WIDTH || width.max(height) < MIN_HD_HEIGHT;
     fs::rename(&downloaded, target).context("publish completed SnapTik MP4")?;
+    if low_quality {
+        let warning = format!(
+            "Video {video_id} downloaded at low quality ({width}x{height}); archived anyway. Expected at least {MIN_HD_WIDTH}x{MIN_HD_HEIGHT}."
+        );
+        // This is deliberately a visible error-level warning, not a returned
+        // error: the MP4 passed container validation and is usable media.
+        Log::error(warning.clone());
+        Log::console(format!("Warning — {warning}"));
+    }
     Log::info(format!(
-        "[snaptik-download] video {video_id}: {} {width}x{height}, {bytes} bytes",
-        if enforce_hd_quality {
-            "accepted"
-        } else {
-            "probed"
-        }
+        "[snaptik-download] video {video_id}: archived {} {width}x{height}, {bytes} bytes",
+        if low_quality { "low-quality" } else { "HD" }
     ));
     Ok(bytes)
 }

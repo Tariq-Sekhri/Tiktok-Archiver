@@ -13,10 +13,18 @@ pub struct Config {
     pub download_fav: bool,
     #[serde(default = "default_poll_accounts")]
     pub poll_accounts: bool,
+    /// Public downloader routes, tried in order. SnapTik is intentionally not
+    /// included: it frequently returns a low-resolution variant.
+    #[serde(default = "default_download_providers")]
+    pub download_providers: Vec<String>,
 }
 
 fn default_poll_accounts() -> bool {
     true
+}
+
+fn default_download_providers() -> Vec<String> {
+    vec!["ttsave".to_string(), "documentaves".to_string()]
 }
 
 pub fn load_config() -> Result<Config> {

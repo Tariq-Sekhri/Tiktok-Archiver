@@ -29,7 +29,7 @@ fn print_usage_and_exit() -> ! {
     );
     eprintln!("  recheck-favorites <video_id>... = remove only those Favorites cache records");
     eprintln!("  dev     = default mode with visible browser and verbose console tracing");
-    eprintln!("  retry <video_id>... = retry exact videos once through SnapTik");
+    eprintln!("  retry <video_id>... = retry exact videos once through configured HD providers");
     process::exit(1);
 }
 //v1

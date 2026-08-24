@@ -1,4 +1,4 @@
-use crate::browser::{dump_html_if_dev, launch_snaptik_downloader, BrowserSession};
+use crate::browser::{dump_html_if_dev, launch_browser_without_cookies, BrowserSession};
 use crate::db::logger::Log;
 use crate::db::video::save_all;
 use crate::db::video::DownloadStatus::Downloaded;
@@ -12,10 +12,49 @@ use std::time::{Duration, Instant};
 
 const BETWEEN_VIDEO_DELAY: Duration = Duration::from_secs(12);
 const MIN_VIDEO_BYTES: u64 = 1024;
-const SNAPTIK_REWARDED_WAIT: Duration = Duration::from_secs(16);
-const SNAPTIK_DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(75);
+const PROVIDER_DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(75);
 const MIN_HD_WIDTH: u16 = 720;
 const MIN_HD_HEIGHT: u16 = 1280;
+
+#[derive(Clone, Copy, Debug)]
+enum DownloadProvider {
+    TTSave,
+    Documentaves,
+}
+
+impl DownloadProvider {
+    fn name(self) -> &'static str {
+        match self {
+            Self::TTSave => "TTSave",
+            Self::Documentaves => "Documentaves",
+        }
+    }
+}
+
+fn configured_providers() -> Result<Vec<DownloadProvider>> {
+    let configured = crate::db::config::load_config()?.download_providers;
+    let mut providers = Vec::new();
+    for provider in configured {
+        match provider.trim().to_ascii_lowercase().as_str() {
+            "ttsave" => providers.push(DownloadProvider::TTSave),
+            "documentaves" | "ssstik" => providers.push(DownloadProvider::Documentaves),
+            "snaptik" => Log::info(
+                "SnapTik is disabled by configuration and will not be used for media downloads"
+                    .to_string(),
+            ),
+            "" => {}
+            unknown => Log::error(format!(
+                "Ignoring unknown download provider `{unknown}` in config.yaml"
+            )),
+        }
+    }
+    if providers.is_empty() {
+        return Err(anyhow!(
+            "No enabled download providers. Set download_providers to ttsave and/or documentaves"
+        ));
+    }
+    Ok(providers)
+}
 
 pub fn download_pending_for_source(
     seen_vids: &mut HashMap<String, Vec<Video>>,
@@ -89,13 +128,11 @@ fn run_download_queue(
         return Ok(());
     }
 
-    // Keep this browser distinct from the signed-in TikTok session.  The
-    // detector stays alive while this cookie-free browser handles public HD
-    // downloads through SnapTik.
-    // SnapTik is the only media-download route. The authenticated TikTok
-    // browser is retained solely for discovery and locating the exact post.
-    let snaptik = launch_snaptik_downloader(true)
-        .context("launch SnapTik downloader; no TikTok-browser media fallback is enabled")?;
+    let providers = configured_providers()?;
+    // Keep this browser separate from the signed-in TikTok session. TikTok is
+    // used for discovery only; public providers receive the exact post URL.
+    let downloader = launch_browser_without_cookies("https://ttsave.net", true)
+        .context("launch public downloader browser")?;
 
     Log::console(format!("{} video(s) to download from {label}", queue.len()));
     for (queue_index, (source_key, video_index)) in queue.iter().enumerate() {
@@ -113,7 +150,7 @@ fn run_download_queue(
             snapshot.username
         ));
 
-        match download_video_from_browser(&snaptik, &snapshot) {
+        match download_video_from_browser(&downloader, &snapshot, &providers) {
             Ok(()) => {
                 let entry =
                     &mut seen_vids.get_mut(source_key).expect("source key exists")[*video_index];
@@ -124,7 +161,7 @@ fn run_download_queue(
                 record_resolution(entry);
                 propagate_hardlinks_for_id(seen_vids, snapshot.id)?;
                 Log::info(format!(
-                    "Video {} downloaded from authenticated browser session ({}ms)",
+                    "Video {} downloaded from configured public provider ({}ms)",
                     snapshot.id,
                     started.elapsed().as_millis()
                 ));
@@ -184,7 +221,11 @@ fn is_missing_profile_card_error(error: &anyhow::Error) -> bool {
     })
 }
 
-fn download_video_from_browser(snaptik: &BrowserSession, video: &Video) -> Result<()> {
+fn download_video_from_browser(
+    downloader: &BrowserSession,
+    video: &Video,
+    providers: &[DownloadProvider],
+) -> Result<()> {
     let target = video.file_path()?;
     Log::dev(format!(
         "[browser-download] video {} target={} favorite={}",
@@ -203,19 +244,55 @@ fn download_video_from_browser(snaptik: &BrowserSession, video: &Video) -> Resul
         fs::create_dir_all(parent)?;
     }
 
-    let bytes = download_video_from_snaptik(snaptik, &video.url, video.id, &target)
-        .with_context(|| format!("SnapTik-only download failed for video {}", video.id))?;
-    Log::info(format!(
-        "Video {} downloaded through SnapTik browser handoff ({} bytes)",
-        video.id, bytes
-    ));
-    Ok(())
+    let mut failures = Vec::new();
+    for provider in providers {
+        match download_video_from_provider(downloader, *provider, &video.url, video.id, &target) {
+            Ok(bytes) => {
+                Log::info(format!(
+                    "Video {} downloaded through {} ({} bytes)",
+                    video.id,
+                    provider.name(),
+                    bytes
+                ));
+                return Ok(());
+            }
+            Err(error) => {
+                Log::error(format!(
+                    "[{}] video {} failed: {error:#}",
+                    provider.name(),
+                    video.id
+                ));
+                failures.push(format!("{}: {error:#}", provider.name()));
+            }
+        }
+    }
+    Err(anyhow!(
+        "all configured HD providers failed for video {}: {}",
+        video.id,
+        failures.join(" | ")
+    ))
 }
 
-/// Runs the observed public SnapTik HD path in its own browser. Chrome is told
-/// through CDP to download into an isolated job directory, bypassing its native
-/// Save As picker; the completed MP4 is then validated and published to target.
-fn download_video_from_snaptik(
+fn download_video_from_provider(
+    session: &BrowserSession,
+    provider: DownloadProvider,
+    video_url: &str,
+    video_id: i64,
+    target: &Path,
+) -> Result<u64> {
+    match provider {
+        DownloadProvider::TTSave => {
+            download_video_from_ttsave(session, video_url, video_id, target)
+        }
+        DownloadProvider::Documentaves => {
+            download_video_from_documentaves(session, video_url, video_id, target)
+        }
+    }
+}
+
+/// Runs the observed TTSave flow: paste URL, Search, then its own Download
+/// Video link. The resulting MP4 is accepted only when it is at least 720x1280.
+fn download_video_from_ttsave(
     session: &BrowserSession,
     video_url: &str,
     video_id: i64,
@@ -223,27 +300,28 @@ fn download_video_from_snaptik(
 ) -> Result<u64> {
     let tab = session.tab()?;
     let download_dir = crate::db::state_dir()
-        .join("snaptik_downloads")
+        .join("provider_downloads")
+        .join("ttsave")
         .join(format!(
             "{video_id}-{}",
             chrono::Local::now().timestamp_millis()
         ));
-    fs::create_dir_all(&download_dir).context("create isolated SnapTik download directory")?;
+    fs::create_dir_all(&download_dir).context("create isolated TTSave download directory")?;
     tab.call_method(Page::SetDownloadBehavior {
         behavior: Page::SetDownloadBehaviorBehaviorOption::Allow,
         download_path: Some(download_dir.to_string_lossy().into_owned()),
     })
-    .context("configure Chrome's SnapTik download location")?;
-    tab.navigate_to("https://snaptik.app/en3")?;
+    .context("configure Chrome's TTSave download location")?;
+    tab.navigate_to("https://ttsave.net")?;
     tab.wait_for_element_with_custom_timeout("input", Duration::from_secs(30))?;
-    dump_html_if_dev(session, &format!("snaptik-{video_id}-ready"));
+    dump_html_if_dev(session, &format!("ttsave-{video_id}-ready"));
 
     let url_json = serde_json::to_string(video_url)?;
     let entered = tab
         .evaluate(
             &format!(
                 r#"(() => {{
-                    const input = document.querySelector('input[placeholder*="TikTok video link"]');
+                    const input = document.querySelector('input[placeholder*="TikTok video/Profile URL"]');
                     if (!input) return false;
                     const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
                     setter.call(input, {url_json});
@@ -258,79 +336,98 @@ fn download_video_from_snaptik(
         .and_then(|value| value.as_bool())
         .unwrap_or(false);
     if !entered {
-        return Err(anyhow!("SnapTik input was not found"));
+        return Err(anyhow!("TTSave input was not found"));
     }
     let submitted = tab
         .evaluate(
-            r#"(() => { const button = Array.from(document.querySelectorAll('button')).find(b => b.innerText.trim() === 'Download'); if (!button) return false; button.click(); return true; })()"#,
+            r#"(() => { const button = Array.from(document.querySelectorAll('button')).find(b => b.innerText.trim() === 'Search'); if (!button) return false; button.click(); return true; })()"#,
             true,
         )?
         .value
         .and_then(|value| value.as_bool())
         .unwrap_or(false);
     if !submitted {
-        return Err(anyhow!("SnapTik Download button was not found"));
+        return Err(anyhow!("TTSave Search button was not found"));
     }
-    tab.wait_for_element_with_custom_timeout("button", Duration::from_secs(20))?;
-    std::thread::sleep(Duration::from_secs(2));
-    dump_html_if_dev(session, &format!("snaptik-{video_id}-result"));
-
-    let hd_ready_deadline = Instant::now() + Duration::from_secs(12);
-    let mut hd_clicked = false;
-    while Instant::now() < hd_ready_deadline && !hd_clicked {
-        hd_clicked = tab
+    let ready_deadline = Instant::now() + Duration::from_secs(35);
+    let mut download_clicked = false;
+    while Instant::now() < ready_deadline && !download_clicked {
+        download_clicked = tab
             .evaluate(
-                r#"(() => { const button = Array.from(document.querySelectorAll('button')).find(b => b.innerText.includes('Download HD') && !b.disabled); if (!button) return false; button.click(); return true; })()"#,
+                r#"(() => { const link = Array.from(document.querySelectorAll('a')).find(a => a.innerText.trim() === 'Download Video' && a.href.includes('tktdl_download_mp4')); if (!link) return false; link.click(); return true; })()"#,
                 true,
             )?
             .value
             .and_then(|value| value.as_bool())
             .unwrap_or(false);
-        if !hd_clicked {
+        if !download_clicked {
             std::thread::sleep(Duration::from_millis(500));
         }
     }
-    if !hd_clicked {
-        return Err(anyhow!("SnapTik HD button was not found"));
+    if !download_clicked {
+        return Err(anyhow!("TTSave Download Video link was not found"));
     }
-    // Retry/probe runs are development modes, but SnapTik's normal observed
-    // handoff is sufficient. Do not add diagnostic delay while testing.
-    let rewarded_wait = SNAPTIK_REWARDED_WAIT;
-    Log::dev(format!(
-        "[snaptik-download] video {video_id}: waiting {}s for SnapTik HD handoff",
-        rewarded_wait.as_secs()
-    ));
-    std::thread::sleep(rewarded_wait);
-    dump_html_if_dev(session, &format!("snaptik-{video_id}-rewarded-prompt"));
-    dump_html_if_dev(session, &format!("snaptik-{video_id}-handoff"));
-    let downloaded = wait_for_snaptik_download(&download_dir, video_id)?;
+    let downloaded = wait_for_provider_download(&download_dir, video_id, "TTSave")?;
     let bytes = fs::metadata(&downloaded)?.len();
     validate_mp4(&downloaded, bytes)?;
     let (width, height) = mp4_dimensions(&downloaded)?
-        .ok_or_else(|| anyhow!("SnapTik MP4 has no readable video dimensions"))?;
+        .ok_or_else(|| anyhow!("TTSave MP4 has no readable video dimensions"))?;
     let low_quality = width.min(height) < MIN_HD_WIDTH || width.max(height) < MIN_HD_HEIGHT;
-    fs::rename(&downloaded, target).context("publish completed SnapTik MP4")?;
     if low_quality {
-        let warning = format!(
-            "Video {video_id} downloaded at low quality ({width}x{height}); archived anyway. Expected at least {MIN_HD_WIDTH}x{MIN_HD_HEIGHT}."
-        );
-        // This is deliberately a visible error-level warning, not a returned
-        // error: the MP4 passed container validation and is usable media.
-        Log::error(warning.clone());
-        Log::console(format!("Warning — {warning}"));
+        return Err(anyhow!(
+            "TTSave returned low quality {width}x{height}; expected at least {MIN_HD_WIDTH}x{MIN_HD_HEIGHT}"
+        ));
     }
+    fs::rename(&downloaded, target).context("publish completed TTSave MP4")?;
     Log::info(format!(
-        "[snaptik-download] video {video_id}: archived {} {width}x{height}, {bytes} bytes",
-        if low_quality { "low-quality" } else { "HD" }
+        "[ttsave-download] video {video_id}: archived HD {width}x{height}, {bytes} bytes"
     ));
     Ok(bytes)
 }
 
-fn wait_for_snaptik_download(download_dir: &Path, video_id: i64) -> Result<PathBuf> {
+/// Documentaves exposes a clear HD result link, but redirects the browser to a
+/// media URL rather than reliably emitting a Chrome download in every setup.
+/// It remains a fallback until that response becomes an MP4 download.
+fn download_video_from_documentaves(
+    session: &BrowserSession,
+    video_url: &str,
+    video_id: i64,
+    _target: &Path,
+) -> Result<u64> {
+    let tab = session.tab()?;
+    tab.navigate_to("https://documentaves.com.co")?;
+    tab.wait_for_element_with_custom_timeout("input", Duration::from_secs(30))?;
+    let url_json = serde_json::to_string(video_url)?;
+    let entered = tab.evaluate(&format!(r#"(() => {{ const input = document.querySelector('input[placeholder*="Paste TikTok video URL"]'); if (!input) return false; const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set; setter.call(input, {url_json}); input.dispatchEvent(new Event('input', {{ bubbles: true }})); input.dispatchEvent(new Event('change', {{ bubbles: true }})); return true; }})()"#), true)?.value.and_then(|value| value.as_bool()).unwrap_or(false);
+    if !entered {
+        return Err(anyhow!("Documentaves input was not found"));
+    }
+    let submitted = tab.evaluate(r#"(() => { const button = Array.from(document.querySelectorAll('button')).find(b => b.innerText.trim() === 'Download'); if (!button) return false; button.click(); return true; })()"#, true)?.value.and_then(|value| value.as_bool()).unwrap_or(false);
+    if !submitted {
+        return Err(anyhow!("Documentaves Download button was not found"));
+    }
+    let ready_deadline = Instant::now() + Duration::from_secs(25);
+    while Instant::now() < ready_deadline {
+        let hd_link = tab.evaluate(r#"(() => Array.from(document.querySelectorAll('a')).find(a => a.innerText.includes('Download [HD] NO_WATERMARK'))?.href || null)()"#, true)?.value.and_then(|value| value.as_str().map(str::to_owned));
+        if let Some(href) = hd_link {
+            return Err(anyhow!(
+                "Documentaves exposed its HD link for video {video_id}, but its redirect does not produce a reliable browser download yet ({href})"
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    }
+    Err(anyhow!("Documentaves HD link was not found"))
+}
+
+fn wait_for_provider_download(
+    download_dir: &Path,
+    video_id: i64,
+    provider: &str,
+) -> Result<PathBuf> {
     let started = Instant::now();
-    while started.elapsed() < SNAPTIK_DOWNLOAD_TIMEOUT {
+    while started.elapsed() < PROVIDER_DOWNLOAD_TIMEOUT {
         let files = fs::read_dir(download_dir)
-            .context("inspect SnapTik download directory")?
+            .with_context(|| format!("inspect {provider} download directory"))?
             .filter_map(Result::ok)
             .map(|entry| entry.path())
             .collect::<Vec<_>>();
@@ -350,7 +447,8 @@ fn wait_for_snaptik_download(download_dir: &Path, video_id: i64) -> Result<PathB
             // checks protect the archive; avoiding a second stability wait
             // keeps targeted developer runs from idling here.
             Log::dev(format!(
-                "[snaptik-download] video {video_id}: Chrome saved {}",
+                "[{}-download] video {video_id}: Chrome saved {}",
+                provider.to_ascii_lowercase(),
                 path.display()
             ));
             return Ok(path);
@@ -358,8 +456,8 @@ fn wait_for_snaptik_download(download_dir: &Path, video_id: i64) -> Result<PathB
         std::thread::sleep(Duration::from_secs(1));
     }
     Err(anyhow!(
-        "SnapTik did not finish a Chrome download within {}s (directory: {})",
-        SNAPTIK_DOWNLOAD_TIMEOUT.as_secs(),
+        "{provider} did not finish a Chrome download within {}s (directory: {})",
+        PROVIDER_DOWNLOAD_TIMEOUT.as_secs(),
         download_dir.display()
     ))
 }

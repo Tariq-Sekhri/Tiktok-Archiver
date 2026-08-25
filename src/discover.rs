@@ -212,8 +212,22 @@ pub fn scroll_while_new_video(
         pass += 1;
         let pass_start = Instant::now();
         Log::dev(format!("[scroll/{label}] pass {pass}: reading page HTML"));
-        let html = get_content_with_timeout(session, Duration::from_secs(5))
-            .context("get_content with timeout")?;
+        // A profile's first viewport is enough to safely queue newly posted
+        // videos. TikTok occasionally leaves the DevTools `get_content` call
+        // hanging immediately after a scroll even though that first viewport
+        // was parsed successfully. Do not throw away those already-discovered
+        // videos just because the optional deeper scan cannot continue.
+        let html = match get_content_with_timeout(session, Duration::from_secs(12)) {
+            Ok(html) => html,
+            Err(error) if !new_vids.is_empty() => {
+                Log::error(format!(
+                    "[scroll/{label}] pass {pass}: page HTML read failed after finding {} new video(s); preserving them for download: {error:#}",
+                    new_vids.len()
+                ));
+                break;
+            }
+            Err(error) => return Err(error).context("get_content with timeout"),
+        };
         let found_vids: Vec<Video> = videos_from_html(&html)?
             .into_iter()
             .filter(|vid| !existing_ids.contains(&vid.id))

@@ -1,4 +1,4 @@
-use crate::browser::{dump_html_if_dev, launch_browser_without_cookies, BrowserSession};
+use crate::browser::{dump_html_if_dev, launch_public_downloader, BrowserSession};
 use crate::db::logger::Log;
 use crate::db::video::save_all;
 use crate::db::video::DownloadStatus::Downloaded;
@@ -131,7 +131,7 @@ fn run_download_queue(
     let providers = configured_providers()?;
     // Keep this browser separate from the signed-in TikTok session. TikTok is
     // used for discovery only; public providers receive the exact post URL.
-    let downloader = launch_browser_without_cookies("https://ttsave.net", true)
+    let downloader = launch_public_downloader("https://ttsave.net", true)
         .context("launch public downloader browser")?;
 
     Log::console(format!("{} video(s) to download from {label}", queue.len()));

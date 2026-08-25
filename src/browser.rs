@@ -1394,6 +1394,10 @@ fn snaptik_profile_path() -> PathBuf {
     state_dir().join("snaptik_downloader_profile")
 }
 
+fn public_downloader_profile_path() -> PathBuf {
+    state_dir().join("public_downloader_profile")
+}
+
 fn resolve_chrome_path() -> Result<PathBuf> {
     headless_chrome::browser::default_executable()
         .map_err(|e| anyhow!("Chrome binary not found: {e}"))
@@ -1565,6 +1569,42 @@ pub fn launch_snaptik_downloader(headless: bool) -> Result<BrowserSession> {
         .context("wait for SnapTik")?;
     Log::info(format!(
         "browser session ready: reason=snaptik-downloader headless={headless}"
+    ));
+    Ok(BrowserSession {
+        tab: Some(tab),
+        browser: Some(logged_browser),
+    })
+}
+
+/// Launches a cookie-free provider browser without competing for the live
+/// authenticated TikTok profile. Discovery keeps that profile open while it
+/// drains its newly found queue, so reusing it here can leave Chrome waiting on
+/// the profile lock indefinitely.
+pub fn launch_public_downloader(url: &str, headless: bool) -> Result<BrowserSession> {
+    let profile_path = public_downloader_profile_path();
+    fs::create_dir_all(&profile_path)?;
+    let launch_opts = build_launch_options(headless, Some(profile_path.clone()))?;
+    let logged_browser = LoggedBrowser::launch(
+        launch_opts,
+        headless,
+        profile_path.display().to_string(),
+        "public-downloader",
+        url,
+    )?;
+    let tab = logged_browser
+        .inner()
+        .new_tab()
+        .context("open public downloader tab")?;
+    tab.set_user_agent(
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+        Some("en-US,en;q=0.9"),
+        None,
+    )?;
+    tab.navigate_to(url).context("open public downloader")?;
+    tab.wait_for_element_with_custom_timeout("body", Duration::from_secs(30))
+        .context("wait for public downloader")?;
+    Log::info(format!(
+        "browser session ready: reason=public-downloader headless={headless}"
     ));
     Ok(BrowserSession {
         tab: Some(tab),

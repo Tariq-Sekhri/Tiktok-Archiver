@@ -866,16 +866,17 @@ pub fn navigate_to_fav(session: &BrowserSession) -> Result<()> {
     // the profile route (and consequently the Favorites tab) is ready.
     const PROFILE_CONTROL_SETTLE: Duration = Duration::from_secs(10);
     const PROFILE_ROUTE_WAIT: Duration = Duration::from_secs(75);
+    const PROFILE_CLICK_RETRY: Duration = Duration::from_secs(5);
     const FAVORITES_TAB_WAIT: Duration = Duration::from_secs(75);
     const FAVORITES_VIDEOS_WAIT: Duration = Duration::from_secs(45);
+    const FAVORITES_TAB_RETRY: Duration = Duration::from_secs(3);
 
     let t0 = Instant::now();
     let tab = session.tab()?;
     // A ready browser session does not mean TikTok's navigation has hydrated.
     // Settle before waiting for the Profile control and reading its href.
     std::thread::sleep(PROFILE_CONTROL_SETTLE);
-    let profile_link = tab
-        .wait_for_element_with_custom_timeout(r#"[data-e2e="nav-profile"]"#, PROFILE_ROUTE_WAIT)
+    tab.wait_for_element_with_custom_timeout(r#"[data-e2e="nav-profile"]"#, PROFILE_ROUTE_WAIT)
         .context("wait for nav-profile")?;
     let profile_path = tab
         .evaluate(
@@ -888,6 +889,11 @@ pub fn navigate_to_fav(session: &BrowserSession) -> Result<()> {
         .value
         .and_then(|value| value.as_str().map(str::to_owned))
         .ok_or_else(|| anyhow!("Favorites navigation could not find the Profile link"))?;
+    if !profile_path.starts_with("/@") || profile_path.len() <= 2 {
+        return Err(anyhow!(
+            "Favorites navigation found an invalid signed-in profile path {profile_path:?}; refusing to navigate to a blank profile"
+        ));
+    }
     let profile_path_json = serde_json::to_string(&profile_path)?;
     let profile_url = format!("https://www.tiktok.com{profile_path}");
     let profile_name = profile_path.strip_prefix("/@").unwrap_or(&profile_path);
@@ -896,9 +902,17 @@ pub fn navigate_to_fav(session: &BrowserSession) -> Result<()> {
         "[fav] signed-in profile: name=@{profile_name} url={profile_url}"
     ));
 
-    Log::dev(format!("[fav] opening profile: @{profile_name} ({profile_url})"));
-    profile_link.click().context("click nav-profile")?;
-    dump_html_if_dev(session, "favorites-profile-clicked");
+    let click_profile_script = r#"(() => {
+        const link = document.querySelector('[data-e2e="nav-profile"]');
+        if (!link || link.getClientRects().length === 0) return false;
+        link.click();
+        return true;
+    })()"#;
+    Log::dev(format!(
+        "[fav] opening profile: @{profile_name} ({profile_url})"
+    ));
+    let mut profile_clicks = 0_u32;
+    let mut last_profile_click = Instant::now() - PROFILE_CLICK_RETRY;
 
     let profile_deadline = Instant::now() + PROFILE_ROUTE_WAIT;
     let mut profile_opened = false;
@@ -917,6 +931,27 @@ pub fn navigate_to_fav(session: &BrowserSession) -> Result<()> {
         if profile_opened {
             break;
         }
+        // TikTok often accepts the first click without changing route while the
+        // navigation shell is still hydrating. Re-query and click the live control
+        // instead of retaining a potentially stale element handle.
+        if last_profile_click.elapsed() >= PROFILE_CLICK_RETRY {
+            let clicked = tab
+                .evaluate(click_profile_script, true)
+                .context("re-click nav-profile while waiting for profile route")?
+                .value
+                .and_then(|value| value.as_bool())
+                .unwrap_or(false);
+            if clicked {
+                profile_clicks += 1;
+                Log::dev(format!(
+                    "[fav] profile route unchanged; clicked nav-profile again (attempt {profile_clicks})"
+                ));
+                if profile_clicks == 1 {
+                    dump_html_if_dev(session, "favorites-profile-clicked");
+                }
+            }
+            last_profile_click = Instant::now();
+        }
         std::thread::sleep(Duration::from_millis(250));
     }
     if !profile_opened {
@@ -925,8 +960,9 @@ pub fn navigate_to_fav(session: &BrowserSession) -> Result<()> {
             "[fav] Profile click did not navigate within {}s; directly opening @{profile_name} at {profile_url} (current URL: {current_url})",
             PROFILE_ROUTE_WAIT.as_secs()
         ));
-        tab.navigate_to(&profile_url)
-            .with_context(|| format!("directly open signed-in Favorites profile @{profile_name}"))?;
+        tab.navigate_to(&profile_url).with_context(|| {
+            format!("directly open signed-in Favorites profile @{profile_name}")
+        })?;
 
         let direct_deadline = Instant::now() + PROFILE_ROUTE_WAIT;
         while Instant::now() < direct_deadline {
@@ -966,15 +1002,25 @@ pub fn navigate_to_fav(session: &BrowserSession) -> Result<()> {
     })()"#;
     let favorites_deadline = Instant::now() + FAVORITES_TAB_WAIT;
     let mut favorites_clicked = false;
+    let mut favorites_clicks = 0_u32;
+    let mut last_favorites_click = Instant::now() - FAVORITES_TAB_RETRY;
     while Instant::now() < favorites_deadline {
-        favorites_clicked = tab
-            .evaluate(favorites_tab_script, true)
-            .context("find and click Favorites tab")?
-            .value
-            .and_then(|value| value.as_bool())
-            .unwrap_or(false);
-        if favorites_clicked {
-            break;
+        if last_favorites_click.elapsed() >= FAVORITES_TAB_RETRY {
+            favorites_clicked = tab
+                .evaluate(favorites_tab_script, true)
+                .context("find and click Favorites tab")?
+                .value
+                .and_then(|value| value.as_bool())
+                .unwrap_or(false);
+            if favorites_clicked {
+                favorites_clicks += 1;
+                Log::dev(format!(
+                    "[fav] clicked Favorites tab (attempt {favorites_clicks}); waiting for video grid"
+                ));
+                last_favorites_click = Instant::now();
+                break;
+            }
+            last_favorites_click = Instant::now();
         }
         std::thread::sleep(Duration::from_millis(250));
     }
@@ -985,8 +1031,46 @@ pub fn navigate_to_fav(session: &BrowserSession) -> Result<()> {
         ));
     }
     dump_html_if_dev(session, "favorites-tab-clicked");
-    tab.wait_for_element_with_custom_timeout("a[href*=\"/video/\"]", FAVORITES_VIDEOS_WAIT)
-        .context("wait for Favorites video cards after click")?;
+    let videos_deadline = Instant::now() + FAVORITES_VIDEOS_WAIT;
+    let mut videos_ready = false;
+    while Instant::now() < videos_deadline {
+        videos_ready = tab
+            .evaluate(
+                r#"document.querySelector('a[href*="/video/"]') !== null"#,
+                true,
+            )?
+            .value
+            .and_then(|value| value.as_bool())
+            .unwrap_or(false);
+        if videos_ready {
+            break;
+        }
+        // The Favorites route does not reliably change the URL. If its grid has
+        // not appeared, click its still-visible tab again rather than waiting on
+        // an inert first click.
+        if last_favorites_click.elapsed() >= FAVORITES_TAB_RETRY {
+            let clicked = tab
+                .evaluate(favorites_tab_script, true)
+                .context("re-click Favorites tab while waiting for video grid")?
+                .value
+                .and_then(|value| value.as_bool())
+                .unwrap_or(false);
+            if clicked {
+                favorites_clicks += 1;
+                Log::dev(format!(
+                    "[fav] Favorites grid not ready; clicked Favorites tab again (attempt {favorites_clicks})"
+                ));
+            }
+            last_favorites_click = Instant::now();
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
+    if !videos_ready {
+        return Err(anyhow!(
+            "Favorites tab was clicked {favorites_clicks} time(s), but no video cards appeared within {}s",
+            FAVORITES_VIDEOS_WAIT.as_secs()
+        ));
+    }
     dump_html_if_dev(session, "favorites-videos-ready");
     Log::dev("[fav] favorites page ready".to_string());
     Log::dev_timing("fav_open", t0);

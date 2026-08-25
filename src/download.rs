@@ -131,9 +131,6 @@ fn run_download_queue(
     let providers = configured_providers()?;
     // Keep this browser separate from the signed-in TikTok session. TikTok is
     // used for discovery only; public providers receive the exact post URL.
-    let downloader = launch_public_downloader("https://ttsave.net", true)
-        .context("launch public downloader browser")?;
-
     Log::console(format!("{} video(s) to download from {label}", queue.len()));
     for (queue_index, (source_key, video_index)) in queue.iter().enumerate() {
         let started = Instant::now();
@@ -150,6 +147,11 @@ fn run_download_queue(
             snapshot.username
         ));
 
+        // Provider pages accumulate redirects, ads, and result-page state.
+        // Keep each item independent so a bad page cannot strand the rest of
+        // the live queue.
+        let downloader = launch_public_downloader("https://ttsave.net", true)
+            .context("launch public downloader browser")?;
         match download_video_from_browser(&downloader, &snapshot, &providers) {
             Ok(()) => {
                 let entry =

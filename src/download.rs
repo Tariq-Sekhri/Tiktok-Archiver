@@ -316,39 +316,20 @@ fn download_video_from_ttsave(
     tab.wait_for_element_with_custom_timeout("input", Duration::from_secs(30))?;
     dump_html_if_dev(session, &format!("ttsave-{video_id}-ready"));
 
-    let url_json = serde_json::to_string(video_url)?;
-    let entered = tab
-        .evaluate(
-            &format!(
-                r#"(() => {{
-                    const input = document.querySelector('input[placeholder*="TikTok video/Profile URL"]');
-                    if (!input) return false;
-                    const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
-                    setter.call(input, {url_json});
-                    input.dispatchEvent(new Event('input', {{ bubbles: true }}));
-                    input.dispatchEvent(new Event('change', {{ bubbles: true }}));
-                    return true;
-                }})()"#
-            ),
-            true,
-        )?
-        .value
-        .and_then(|value| value.as_bool())
-        .unwrap_or(false);
-    if !entered {
-        return Err(anyhow!("TTSave input was not found"));
-    }
-    let submitted = tab
-        .evaluate(
-            r#"(() => { const button = Array.from(document.querySelectorAll('button')).find(b => b.innerText.trim() === 'Search'); if (!button) return false; button.click(); return true; })()"#,
-            true,
-        )?
-        .value
-        .and_then(|value| value.as_bool())
-        .unwrap_or(false);
-    if !submitted {
-        return Err(anyhow!("TTSave Search button was not found"));
-    }
+    // TTSave's page occasionally leaves a DevTools `Runtime.evaluate` request
+    // pending after its ad scripts load. Use Chrome's native input/click
+    // protocol instead, which also exercises the site's normal event handlers.
+    let input = tab
+        .wait_for_element_with_custom_timeout("#tktdl-url", Duration::from_secs(15))
+        .context("TTSave input was not found")?;
+    input.click().context("focus TTSave input")?;
+    input
+        .type_into(video_url)
+        .context("enter TTSave video URL")?;
+    let search = tab
+        .wait_for_element_with_custom_timeout("#tktdl-search", Duration::from_secs(15))
+        .context("TTSave Search button was not found")?;
+    search.click().context("submit TTSave search")?;
     let ready_deadline = Instant::now() + Duration::from_secs(35);
     let mut download_clicked = false;
     while Instant::now() < ready_deadline && !download_clicked {

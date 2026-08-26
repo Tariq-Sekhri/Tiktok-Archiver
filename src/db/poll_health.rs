@@ -7,7 +7,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::db::{atomic_write_text, critical_recovery, ensure_file, logger::Log, state_dir};
 
-const SUSTAINED_FAILURE_COUNT: u64 = 2;
+// A genuine TikTok block needs prompt attention. Ordinary transient browser,
+// navigation, and filesystem failures should have room to recover on their own.
+const TIKTOK_BLOCKING_FAILURE_COUNT: u64 = 2;
+const OTHER_FAILURE_COUNT: u64 = 5;
 
 #[derive(Debug, Serialize, Deserialize, Default)]
 struct PollHealth {
@@ -59,14 +62,13 @@ fn record_poll_failure(error: &str) -> Option<String> {
     let count = state.consecutive_failures;
     let _ = save(&state);
 
-    if count < SUSTAINED_FAILURE_COUNT {
+    let critical_threshold = critical_failure_threshold(error);
+    if count < critical_threshold {
         return None;
     }
 
     Some(format!(
-        "Poll cycle errors occurred {} times in a row. Fix the issue (often: run login to refresh cookies), then dismiss this alert to resume.\n\nRecent errors:\n{}\n\nSee state/error.log for full details.",
-        count,
-        error
+        "Poll cycle errors occurred {count} times in a row (critical threshold: {critical_threshold}). Fix the issue, then dismiss this alert to resume.\n\nRecent errors:\n{error}\n\nSee state/error.log for full details.",
     ))
 }
 
@@ -103,11 +105,52 @@ pub fn is_port_exhaustion_error(error: &str) -> bool {
 }
 
 pub fn is_tiktok_slow_down_error(error: &str) -> bool {
-    error
-        .to_ascii_lowercase()
-        .contains("err_http_response_code_failure")
+    is_tiktok_blocking_error(error)
+}
+
+fn critical_failure_threshold(error: &str) -> u64 {
+    if is_tiktok_blocking_error(error) {
+        TIKTOK_BLOCKING_FAILURE_COUNT
+    } else {
+        OTHER_FAILURE_COUNT
+    }
+}
+
+fn is_tiktok_blocking_error(error: &str) -> bool {
+    let normalized = error.to_ascii_lowercase();
+    normalized.contains("err_http_response_code_failure")
+        || (normalized.contains("tiktok")
+            && (normalized.contains("403")
+                || normalized.contains("forbidden")
+                || normalized.contains("access denied")
+                || normalized.contains("blocked")))
 }
 
 pub fn maybe_critical_fail_on_poll_error(error: &str) {
     handle_poll_cycle_errors(&[error.to_string()]);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{critical_failure_threshold, OTHER_FAILURE_COUNT, TIKTOK_BLOCKING_FAILURE_COUNT};
+
+    #[test]
+    fn tiktok_blocking_errors_escalate_after_two_failures() {
+        assert_eq!(
+            critical_failure_threshold("TikTok returned HTTP 403 Forbidden"),
+            TIKTOK_BLOCKING_FAILURE_COUNT
+        );
+        assert_eq!(
+            critical_failure_threshold("ERR_HTTP_RESPONSE_CODE_FAILURE"),
+            TIKTOK_BLOCKING_FAILURE_COUNT
+        );
+    }
+
+    #[test]
+    fn transient_errors_need_five_consecutive_failures() {
+        assert_eq!(
+            critical_failure_threshold("browser launch failed: The event waited for never came"),
+            OTHER_FAILURE_COUNT
+        );
+    }
 }

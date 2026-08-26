@@ -1,5 +1,7 @@
 use std::{
-    process, thread,
+    process,
+    sync::OnceLock,
+    thread,
     time::{Duration, Instant},
 };
 
@@ -220,18 +222,7 @@ fn refresh_menu(
 
 fn icon_for(unread_total: u64) -> Icon {
     const SIZE: u32 = 16;
-    let mut pixels = vec![0u8; (SIZE * SIZE * 4) as usize];
-    for y in 0..SIZE {
-        for x in 0..SIZE {
-            let index = ((y * SIZE + x) * 4) as usize;
-            let inside = (2..14).contains(&x) && (2..14).contains(&y);
-            pixels[index..index + 4].copy_from_slice(if inside {
-                &[25, 28, 38, 255]
-            } else {
-                &[0, 0, 0, 0]
-            });
-        }
-    }
+    let mut pixels = base_icon_pixels().clone();
     // A compact red badge keeps the unread total visible even when the menu is
     // closed. Counts above 99 remain exact in the tooltip and menu.
     if unread_total > 0 {
@@ -248,6 +239,42 @@ fn icon_for(unread_total: u64) -> Icon {
         }
     }
     Icon::from_rgba(pixels, SIZE, SIZE).expect("valid tray icon pixels")
+}
+
+fn base_icon_pixels() -> &'static Vec<u8> {
+    const SIZE: u32 = 16;
+    static ICON_PIXELS: OnceLock<Vec<u8>> = OnceLock::new();
+    ICON_PIXELS.get_or_init(|| {
+        let mut decoder = png::Decoder::new(std::io::Cursor::new(include_bytes!(
+            "../assets/tta-tray-icon.png"
+        )));
+        decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
+        let mut reader = decoder
+            .read_info()
+            .expect("embedded TTA tray PNG is readable");
+        let mut source = vec![0; reader.output_buffer_size()];
+        let info = reader
+            .next_frame(&mut source)
+            .expect("embedded TTA tray PNG decodes");
+        let source = &source[..info.buffer_size()];
+        assert_eq!(
+            info.color_type,
+            png::ColorType::Rgba,
+            "TTA tray PNG must be RGBA"
+        );
+        let mut resized = vec![0; (SIZE * SIZE * 4) as usize];
+        for y in 0..SIZE {
+            for x in 0..SIZE {
+                let source_x = x * info.width / SIZE;
+                let source_y = y * info.height / SIZE;
+                let source_index = ((source_y * info.width + source_x) * 4) as usize;
+                let target_index = ((y * SIZE + x) * 4) as usize;
+                resized[target_index..target_index + 4]
+                    .copy_from_slice(&source[source_index..source_index + 4]);
+            }
+        }
+        resized
+    })
 }
 
 fn draw_badge_digit(pixels: &mut [u8], x: u32, y: u32, digit: u8) {

@@ -9,7 +9,6 @@ dependencies = [
  "anyhow",
  "chrono",
  "headless_chrome",
- "png",
  "rand",
  "regex",
  "reqwest",

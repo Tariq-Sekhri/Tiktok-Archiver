@@ -1,7 +1,5 @@
 use std::{
-    process,
-    sync::OnceLock,
-    thread,
+    process, thread,
     time::{Duration, Instant},
 };
 
@@ -222,7 +220,17 @@ fn refresh_menu(
 
 fn icon_for(unread_total: u64) -> Icon {
     const SIZE: u32 = 16;
-    let mut pixels = base_icon_pixels().clone();
+    let mut pixels = vec![0u8; (SIZE * SIZE * 4) as usize];
+    // Source artwork: assets/tta-tray-icon.svg. Keep this pixel fallback
+    // deliberately geometric so it remains crisp at 16px on Windows.
+    fill_rect(&mut pixels, 3, 3, 10, 2, [20, 217, 255, 255]);
+    fill_rect(&mut pixels, 3, 4, 2, 9, [20, 217, 255, 255]);
+    fill_rect(&mut pixels, 3, 12, 10, 2, [20, 217, 255, 255]);
+    fill_rect(&mut pixels, 11, 4, 2, 9, [20, 217, 255, 255]);
+    fill_rect(&mut pixels, 7, 5, 2, 4, [255, 43, 181, 255]);
+    fill_rect(&mut pixels, 6, 8, 4, 2, [255, 43, 181, 255]);
+    fill_rect(&mut pixels, 5, 9, 6, 2, [255, 43, 181, 255]);
+    fill_rect(&mut pixels, 6, 6, 1, 2, [255, 255, 255, 230]);
     // A compact red badge keeps the unread total visible even when the menu is
     // closed. Counts above 99 remain exact in the tooltip and menu.
     if unread_total > 0 {
@@ -241,40 +249,14 @@ fn icon_for(unread_total: u64) -> Icon {
     Icon::from_rgba(pixels, SIZE, SIZE).expect("valid tray icon pixels")
 }
 
-fn base_icon_pixels() -> &'static Vec<u8> {
+fn fill_rect(pixels: &mut [u8], x: u32, y: u32, width: u32, height: u32, color: [u8; 4]) {
     const SIZE: u32 = 16;
-    static ICON_PIXELS: OnceLock<Vec<u8>> = OnceLock::new();
-    ICON_PIXELS.get_or_init(|| {
-        let mut decoder = png::Decoder::new(std::io::Cursor::new(include_bytes!(
-            "../assets/tta-tray-icon.png"
-        )));
-        decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
-        let mut reader = decoder
-            .read_info()
-            .expect("embedded TTA tray PNG is readable");
-        let mut source = vec![0; reader.output_buffer_size()];
-        let info = reader
-            .next_frame(&mut source)
-            .expect("embedded TTA tray PNG decodes");
-        let source = &source[..info.buffer_size()];
-        assert_eq!(
-            info.color_type,
-            png::ColorType::Rgba,
-            "TTA tray PNG must be RGBA"
-        );
-        let mut resized = vec![0; (SIZE * SIZE * 4) as usize];
-        for y in 0..SIZE {
-            for x in 0..SIZE {
-                let source_x = x * info.width / SIZE;
-                let source_y = y * info.height / SIZE;
-                let source_index = ((source_y * info.width + source_x) * 4) as usize;
-                let target_index = ((y * SIZE + x) * 4) as usize;
-                resized[target_index..target_index + 4]
-                    .copy_from_slice(&source[source_index..source_index + 4]);
-            }
+    for row in y..(y + height).min(SIZE) {
+        for column in x..(x + width).min(SIZE) {
+            let index = ((row * SIZE + column) * 4) as usize;
+            pixels[index..index + 4].copy_from_slice(&color);
         }
-        resized
-    })
+    }
 }
 
 fn draw_badge_digit(pixels: &mut [u8], x: u32, y: u32, digit: u8) {

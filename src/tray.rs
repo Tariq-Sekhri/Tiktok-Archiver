@@ -219,31 +219,32 @@ fn refresh_menu(
 }
 
 fn icon_for(unread_total: u64) -> Icon {
-    const SIZE: u32 = 32;
+    const SIZE: u32 = 16;
     let mut pixels = vec![0u8; (SIZE * SIZE * 4) as usize];
     // Source artwork: assets/tta-tray-icon.svg. Keep this pixel fallback
     // deliberately geometric so it remains crisp at 16px on Windows.
     let purple = [168, 85, 247, 255];
     // Classic download silhouette: shaft, widening arrowhead, then a
     // separated U-shaped receiving tray.
-    fill_rect(&mut pixels, 14, 3, 4, 14, purple);
-    fill_rect(&mut pixels, 11, 16, 10, 3, purple);
-    fill_rect(&mut pixels, 8, 18, 16, 3, purple);
-    fill_rect(&mut pixels, 5, 20, 22, 3, purple);
-    fill_rect(&mut pixels, 3, 26, 4, 6, purple);
-    fill_rect(&mut pixels, 25, 26, 4, 6, purple);
-    fill_rect(&mut pixels, 3, 29, 26, 3, purple);
+    fill_rect(&mut pixels, 7, 1, 2, 6, purple);
+    fill_rect(&mut pixels, 6, 6, 4, 2, purple);
+    fill_rect(&mut pixels, 5, 7, 6, 2, purple);
+    fill_rect(&mut pixels, 4, 8, 8, 2, purple);
+    fill_rect(&mut pixels, 3, 9, 10, 2, purple);
+    fill_rect(&mut pixels, 2, 12, 2, 3, purple);
+    fill_rect(&mut pixels, 12, 12, 2, 3, purple);
+    fill_rect(&mut pixels, 2, 14, 12, 2, purple);
     // A compact red badge keeps the unread total visible even when the menu is
     // closed. Counts above 99 remain exact in the tooltip and menu.
     if unread_total > 0 {
-        for y in 0..12 {
-            for x in 20..32 {
+        for y in 0..7 {
+            for x in 9..16 {
                 let index = ((y * SIZE + x) * 4) as usize;
                 pixels[index..index + 4].copy_from_slice(&[222, 48, 62, 255]);
             }
         }
         let badge_text = unread_total.min(99).to_string();
-        let start_x = if badge_text.len() == 1 { 24 } else { 20 };
+        let start_x = if badge_text.len() == 1 { 11 } else { 9 };
         for (offset, digit) in badge_text.bytes().enumerate() {
             draw_badge_digit(&mut pixels, start_x + offset as u32 * 4, 1, digit);
         }
@@ -262,7 +263,7 @@ fn fill_rect(pixels: &mut [u8], x: u32, y: u32, width: u32, height: u32, color: 
 }
 
 fn draw_badge_digit(pixels: &mut [u8], x: u32, y: u32, digit: u8) {
-    const SIZE: u32 = 32;
+    const SIZE: u32 = 16;
     const GLYPHS: [[u8; 5]; 10] = [
         [0b111, 0b101, 0b101, 0b101, 0b111],
         [0b010, 0b110, 0b010, 0b010, 0b111],

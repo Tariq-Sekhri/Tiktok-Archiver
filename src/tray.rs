@@ -5,6 +5,7 @@ use std::{
 
 use tao::event::{Event, StartCause};
 use tao::event_loop::{ControlFlow, EventLoopBuilder};
+use tao::platform::windows::EventLoopBuilderExtWindows;
 use tray_icon::{
     menu::{ContextMenu, Menu, MenuEvent, MenuItem, PredefinedMenuItem},
     Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent,
@@ -26,7 +27,9 @@ pub fn start() {
 }
 
 fn run() {
-    let event_loop = EventLoopBuilder::<UserEvent>::with_user_event().build();
+    let mut event_loop_builder = EventLoopBuilder::<UserEvent>::with_user_event();
+    event_loop_builder.with_any_thread(true);
+    let event_loop = event_loop_builder.build();
 
     let proxy = event_loop.create_proxy();
     TrayIconEvent::set_event_handler(Some(move |event| {
@@ -77,11 +80,19 @@ fn run() {
 
         match event {
             Event::NewEvents(StartCause::Init) => {
-                tray_icon = TrayIconBuilder::new()
+                tray_icon = match TrayIconBuilder::new()
                     .with_tooltip("TTA — 0 new videos")
                     .with_icon(icon_for(0))
                     .build()
-                    .ok();
+                {
+                    Ok(icon) => Some(icon),
+                    Err(error) => {
+                        crate::db::logger::Log::error(format!(
+                            "TTA tray icon could not be created: {error}"
+                        ));
+                        None
+                    }
+                };
                 if let Some(icon) = tray_icon.as_ref() {
                     // Show the exact same menu for either button, so the icon
                     // acts as a toggle: the next click dismisses the open menu.

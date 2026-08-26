@@ -97,6 +97,9 @@ fn run() {
                     // Show the exact same menu for either button, so the icon
                     // acts as a toggle: the next click dismisses the open menu.
                     unsafe { menu.attach_menu_subclass_for_hwnd(icon.window_handle() as isize) };
+                    crate::db::logger::Log::info(
+                        "TTA tray ready: left/right click opens the activity menu".to_string(),
+                    );
                     refresh_menu(
                         icon,
                         &unread_item,

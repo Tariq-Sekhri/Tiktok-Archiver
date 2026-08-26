@@ -227,10 +227,13 @@ fn icon_for(unread_total: u64) -> Icon {
     // Classic download silhouette: shaft, widening arrowhead, then a
     // separated U-shaped receiving tray.
     fill_rect(&mut pixels, 7, 1, 2, 7, purple);
-    fill_rect(&mut pixels, 6, 7, 4, 2, purple);
-    fill_rect(&mut pixels, 5, 8, 6, 2, purple);
-    fill_rect(&mut pixels, 4, 9, 8, 2, purple);
-    fill_rect(&mut pixels, 3, 10, 10, 2, purple);
+    // The arrowhead must narrow toward its bottom point. Widening it here
+    // makes a tray icon read as an upload arrow or a bottle.
+    fill_rect(&mut pixels, 3, 7, 10, 1, purple);
+    fill_rect(&mut pixels, 4, 8, 8, 1, purple);
+    fill_rect(&mut pixels, 5, 9, 6, 1, purple);
+    fill_rect(&mut pixels, 6, 10, 4, 1, purple);
+    fill_rect(&mut pixels, 7, 11, 2, 1, purple);
     fill_rect(&mut pixels, 2, 14, 12, 2, purple);
     // A compact red badge keeps the unread total visible even when the menu is
     // closed. Counts above 99 remain exact in the tooltip and menu.

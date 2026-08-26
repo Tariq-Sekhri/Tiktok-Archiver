@@ -4,6 +4,7 @@ mod core;
 mod db;
 mod discover;
 mod download;
+mod tray;
 
 use crate::core::{default_loop, retry_videos};
 use crate::db::check_state;
@@ -105,8 +106,14 @@ async fn main() {
             let msg = format!("Error logging in: {}", e);
             Log::critical_fail(msg.clone());
         }),
-        RunMode::Default => default_loop().await,
-        RunMode::Dev => default_loop().await,
+        RunMode::Default => {
+            tray::start();
+            default_loop().await;
+        }
+        RunMode::Dev => {
+            tray::start();
+            default_loop().await;
+        }
         RunMode::Retry(ids) => retry_videos(&ids).unwrap_or_else(|e| {
             Log::critical_fail(format!("Targeted browser retry failed: {e:#}"));
         }),

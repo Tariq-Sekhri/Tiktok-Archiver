@@ -4,6 +4,7 @@ pub mod critical_alert;
 pub mod critical_recovery;
 pub mod logger;
 pub mod poll_health;
+pub mod tray_state;
 pub mod video;
 
 use crate::{

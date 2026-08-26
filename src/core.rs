@@ -10,6 +10,7 @@ use crate::{
         poll_health::{
             handle_poll_cycle_errors, is_tiktok_slow_down_error, maybe_critical_fail_on_poll_error,
         },
+        tray_state::polling_enabled,
         video::load_all,
     },
     download::{download_pending_for_source, download_selected, pending_profile_sources},
@@ -281,6 +282,10 @@ async fn main_loop(usernames: Vec<String>, config: Config) -> Result<(), Vec<Str
 
 pub async fn default_loop() {
     loop {
+        if !polling_enabled() {
+            timeout(1, LogLevel::Dev).await;
+            continue;
+        }
         let cycle_start = Instant::now();
         Log::console("Poll cycle".to_string());
         Log::info("poll cycle starting".to_string());

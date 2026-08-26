@@ -1,5 +1,6 @@
 use crate::browser::{dump_html_if_dev, launch_public_downloader, BrowserSession};
 use crate::db::logger::Log;
+use crate::db::tray_state;
 use crate::db::video::save_all;
 use crate::db::video::DownloadStatus::Downloaded;
 use crate::db::video::{mp4_dimensions, Video, VIDEO_EXT};
@@ -162,6 +163,12 @@ fn run_download_queue(
                 entry.download_date = Some(chrono::Local::now().naive_local());
                 record_resolution(entry);
                 propagate_hardlinks_for_id(seen_vids, snapshot.id)?;
+                if let Err(error) = tray_state::record_download(&snapshot.username) {
+                    Log::error(format!(
+                        "Video {} downloaded, but tray notification state could not be saved: {error:#}",
+                        snapshot.id
+                    ));
+                }
                 Log::info(format!(
                     "Video {} downloaded from configured public provider ({}ms)",
                     snapshot.id,

@@ -223,11 +223,11 @@ fn icon_for(unread_total: u64) -> Icon {
     let mut pixels = vec![0u8; (SIZE * SIZE * 4) as usize];
     // Source artwork: assets/tta-tray-icon.svg. Keep this pixel fallback
     // deliberately geometric so it remains crisp at 16px on Windows.
-    fill_rect(&mut pixels, 6, 2, 4, 7, [168, 85, 247, 255]);
-    fill_rect(&mut pixels, 4, 8, 8, 2, [168, 85, 247, 255]);
-    fill_rect(&mut pixels, 5, 9, 6, 2, [168, 85, 247, 255]);
-    fill_rect(&mut pixels, 3, 10, 10, 2, [168, 85, 247, 255]);
-    fill_rect(&mut pixels, 3, 14, 10, 2, [168, 85, 247, 255]);
+    fill_rect(&mut pixels, 6, 1, 4, 8, [168, 85, 247, 255]);
+    fill_rect(&mut pixels, 5, 8, 6, 2, [168, 85, 247, 255]);
+    fill_rect(&mut pixels, 4, 9, 8, 2, [168, 85, 247, 255]);
+    fill_rect(&mut pixels, 2, 10, 12, 2, [168, 85, 247, 255]);
+    fill_rect(&mut pixels, 2, 14, 12, 2, [168, 85, 247, 255]);
     // A compact red badge keeps the unread total visible even when the menu is
     // closed. Counts above 99 remain exact in the tooltip and menu.
     if unread_total > 0 {

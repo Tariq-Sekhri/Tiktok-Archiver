@@ -163,7 +163,12 @@ fn run_download_queue(
                 entry.download_date = Some(chrono::Local::now().naive_local());
                 record_resolution(entry);
                 propagate_hardlinks_for_id(seen_vids, snapshot.id)?;
-                if let Err(error) = tray_state::record_download(&snapshot.username) {
+                let tray_source = if source_key == "favorite" {
+                    "fav"
+                } else {
+                    &snapshot.username
+                };
+                if let Err(error) = tray_state::record_download(tray_source) {
                     Log::error(format!(
                         "Video {} downloaded, but tray notification state could not be saved: {error:#}",
                         snapshot.id

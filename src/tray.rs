@@ -11,7 +11,10 @@ use tray_icon::{
     Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent,
 };
 
-use crate::db::{config::load_tracked_accounts, tray_state};
+use crate::db::{
+    config::{load_config, load_tracked_accounts},
+    tray_state,
+};
 
 const REFRESH_INTERVAL: Duration = Duration::from_secs(1);
 
@@ -43,20 +46,32 @@ fn run() {
     let menu = Menu::new();
     let unread_item = MenuItem::with_id("unread", "New videos: 0", false, None);
     let account_heading = MenuItem::new("Tracked users", false, None);
-    let account_items = load_tracked_accounts()
-        .unwrap_or_default()
-        .into_iter()
-        .map(|username| {
-            let visible_name = username.trim_start_matches('@').to_string();
-            let item = MenuItem::with_id(
-                format!("account:{visible_name}"),
-                format!("{visible_name} | 0"),
-                false,
-                None,
-            );
-            (visible_name, item)
-        })
-        .collect::<Vec<_>>();
+    let mut account_items = if load_config()
+        .map(|config| config.download_fav)
+        .unwrap_or(false)
+    {
+        vec![(
+            "fav".to_string(),
+            MenuItem::with_id("account:fav", "fav | 0", false, None),
+        )]
+    } else {
+        Vec::new()
+    };
+    account_items.extend(
+        load_tracked_accounts()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|username| {
+                let visible_name = username.trim_start_matches('@').to_string();
+                let item = MenuItem::with_id(
+                    format!("account:{visible_name}"),
+                    format!("{visible_name} | 0"),
+                    false,
+                    None,
+                );
+                (visible_name, item)
+            }),
+    );
     let status_item = MenuItem::with_id("status", "Polling: running", false, None);
     let restart_item = MenuItem::with_id("restart", "Restart TTA", true, None);
     let stop_item = MenuItem::with_id("stop", "Stop TTA", true, None);

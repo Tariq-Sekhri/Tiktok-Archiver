@@ -1,5 +1,6 @@
 use std::{
-    process, thread,
+    process::{self, Command},
+    thread,
     time::{Duration, Instant},
 };
 
@@ -44,7 +45,6 @@ fn run() {
     }));
 
     let menu = Menu::new();
-    let unread_item = MenuItem::with_id("unread", "New videos: 0", false, None);
     let account_heading = MenuItem::new("Tracked users", false, None);
     let mut account_items = if load_config()
         .map(|config| config.download_fav)
@@ -52,7 +52,7 @@ fn run() {
     {
         vec![(
             "fav".to_string(),
-            MenuItem::with_id("account:fav", "fav | 0", false, None),
+            MenuItem::with_id("account:fav", "fav | 0", true, None),
         )]
     } else {
         Vec::new()
@@ -66,7 +66,7 @@ fn run() {
                 let item = MenuItem::with_id(
                     format!("account:{visible_name}"),
                     format!("{visible_name} | 0"),
-                    false,
+                    true,
                     None,
                 );
                 (visible_name, item)
@@ -77,7 +77,7 @@ fn run() {
     let stop_item = MenuItem::with_id("stop", "Stop TTA", true, None);
     let start_item = MenuItem::with_id("start", "Start TTA", false, None);
 
-    let _ = menu.append_items(&[&unread_item, &account_heading]);
+    let _ = menu.append(&account_heading);
     for (_, item) in &account_items {
         let _ = menu.append(item);
     }
@@ -115,14 +115,7 @@ fn run() {
                     crate::db::logger::Log::info(
                         "TTA tray ready: left/right click opens the activity menu".to_string(),
                     );
-                    refresh_menu(
-                        icon,
-                        &unread_item,
-                        &account_items,
-                        &status_item,
-                        &stop_item,
-                        &start_item,
-                    );
+                    refresh_menu(icon, &account_items, &status_item, &stop_item, &start_item);
                 }
             }
             Event::UserEvent(UserEvent::Tray(TrayIconEvent::Click {
@@ -133,28 +126,14 @@ fn run() {
                 && matches!(button, MouseButton::Left | MouseButton::Right) =>
             {
                 if let Some(icon) = tray_icon.as_ref() {
-                    refresh_menu(
-                        icon,
-                        &unread_item,
-                        &account_items,
-                        &status_item,
-                        &stop_item,
-                        &start_item,
-                    );
+                    refresh_menu(icon, &account_items, &status_item, &stop_item, &start_item);
                     // This returns only when the menu has been dismissed, so its
                     // list remains visible before the unread notification resets.
                     unsafe {
                         menu.show_context_menu_for_hwnd(icon.window_handle() as isize, None);
                     }
                     let _ = tray_state::clear_unread_downloads();
-                    refresh_menu(
-                        icon,
-                        &unread_item,
-                        &account_items,
-                        &status_item,
-                        &stop_item,
-                        &start_item,
-                    );
+                    refresh_menu(icon, &account_items, &status_item, &stop_item, &start_item);
                 }
             }
             Event::UserEvent(UserEvent::Menu(event)) if event.id == restart_item.id() => {
@@ -162,42 +141,30 @@ fn run() {
                 // this executable cleanly, including its tray thread.
                 process::exit(1);
             }
+            Event::UserEvent(UserEvent::Menu(event))
+                if account_items.iter().any(|(_, item)| event.id == item.id()) =>
+            {
+                if let Some((username, _)) =
+                    account_items.iter().find(|(_, item)| event.id == item.id())
+                {
+                    open_tms_folder(username);
+                }
+            }
             Event::UserEvent(UserEvent::Menu(event)) if event.id == stop_item.id() => {
                 let _ = tray_state::set_polling_enabled(false);
                 if let Some(icon) = tray_icon.as_ref() {
-                    refresh_menu(
-                        icon,
-                        &unread_item,
-                        &account_items,
-                        &status_item,
-                        &stop_item,
-                        &start_item,
-                    );
+                    refresh_menu(icon, &account_items, &status_item, &stop_item, &start_item);
                 }
             }
             Event::UserEvent(UserEvent::Menu(event)) if event.id == start_item.id() => {
                 let _ = tray_state::set_polling_enabled(true);
                 if let Some(icon) = tray_icon.as_ref() {
-                    refresh_menu(
-                        icon,
-                        &unread_item,
-                        &account_items,
-                        &status_item,
-                        &stop_item,
-                        &start_item,
-                    );
+                    refresh_menu(icon, &account_items, &status_item, &stop_item, &start_item);
                 }
             }
             Event::NewEvents(StartCause::ResumeTimeReached { .. }) => {
                 if let Some(icon) = tray_icon.as_ref() {
-                    refresh_menu(
-                        icon,
-                        &unread_item,
-                        &account_items,
-                        &status_item,
-                        &stop_item,
-                        &start_item,
-                    );
+                    refresh_menu(icon, &account_items, &status_item, &stop_item, &start_item);
                 }
             }
             _ => {}
@@ -207,7 +174,6 @@ fn run() {
 
 fn refresh_menu(
     tray_icon: &TrayIcon,
-    unread_item: &MenuItem,
     account_items: &[(String, MenuItem)],
     status_item: &MenuItem,
     stop_item: &MenuItem,
@@ -215,7 +181,6 @@ fn refresh_menu(
 ) {
     let state = tray_state::snapshot();
     let unread_total: u64 = state.unread_by_username.values().sum();
-    unread_item.set_text(format!("New videos: {unread_total}"));
     for (username, item) in account_items {
         item.set_text(format!(
             "{username} | {}",
@@ -231,6 +196,32 @@ fn refresh_menu(
     start_item.set_enabled(!state.polling_enabled);
     let _ = tray_icon.set_tooltip(Some(format!("TTA — {unread_total} new video(s)")));
     let _ = tray_icon.set_icon(Some(icon_for(unread_total)));
+}
+
+fn open_tms_folder(username: &str) {
+    let folder = if username == "fav" { "favs" } else { username };
+    let url = format!(
+        "http://localhost:3000/?folder=Tiktok%20Archiver%2F{}",
+        percent_encode(folder)
+    );
+    if let Err(error) = Command::new("cmd.exe")
+        .args(["/C", "start", "", &url])
+        .spawn()
+    {
+        crate::db::logger::Log::error(format!("Could not open TMS folder {folder}: {error}"));
+    }
+}
+
+fn percent_encode(value: &str) -> String {
+    value
+        .bytes()
+        .flat_map(|byte| match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                vec![byte as char]
+            }
+            _ => format!("%{byte:02X}").chars().collect::<Vec<_>>(),
+        })
+        .collect()
 }
 
 fn icon_for(unread_total: u64) -> Icon {

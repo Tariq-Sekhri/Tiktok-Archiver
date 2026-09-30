@@ -162,6 +162,7 @@ fn run_download_queue(
                 entry.browser_download_attempted = true;
                 entry.download_date = Some(chrono::Local::now().naive_local());
                 record_resolution(entry);
+                crate::discord::enqueue_download(entry);
                 propagate_hardlinks_for_id(seen_vids, snapshot.id)?;
                 let tray_source = if source_key == "favorite" {
                     "fav"
@@ -545,6 +546,7 @@ fn propagate_hardlinks_for_id(seen_vids: &mut HashMap<String, Vec<Video>>, id: i
                     video.source_available = true;
                     video.browser_download_attempted = true;
                     video.download_date = Some(chrono::Local::now().naive_local());
+                    crate::discord::enqueue_download(video);
                 }
                 record_resolution(video);
                 continue;
@@ -557,6 +559,7 @@ fn propagate_hardlinks_for_id(seen_vids: &mut HashMap<String, Vec<Video>>, id: i
             video.source_available = true;
             video.browser_download_attempted = true;
             video.download_date = Some(chrono::Local::now().naive_local());
+            crate::discord::enqueue_download(video);
             record_resolution(video);
         }
     }

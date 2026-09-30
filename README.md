@@ -33,6 +33,55 @@ download_fav: false
 - `download_dir`: base directory where per‑user folders and videos are stored.
 - `download_fav`: when `true`, also watch and download videos from the signed‑in account’s Favorites tab (see below).
 
+### Discord uploads (optional, per creator)
+
+Uploads use Discord incoming webhooks. Each creator has an independent `enabled`
+flag, which defaults to `false` when omitted. Users without an entry never upload.
+Create a webhook in the target channel and keep its URL in the ignored local
+`config.yaml`; treat the URL as a secret. Several users may share one webhook,
+or each user may post to a different channel.
+
+```yaml
+accounts:
+  - example_creator
+  - another_creator
+download_dir: downloads
+discord_max_upload_bytes: 10000000 # 10 MB cutoff
+discord_uploads:
+  example_creator:
+    enabled: false # set true to upload future completed downloads
+    webhook_url: "https://discord.com/api/webhooks/WEBHOOK_ID/WEBHOOK_TOKEN"
+  another_creator:
+    enabled: false
+    webhook_url: "https://discord.com/api/webhooks/OTHER_ID/OTHER_TOKEN"
+  favorite:
+    enabled: false # independent of creator uploads; requires download_fav: true
+    webhook_url: "https://discord.com/api/webhooks/FAVORITES_ID/FAVORITES_TOKEN"
+```
+
+Newly completed profile downloads and linked copies are routed by the video's
+creator username. Favorites use the separate `favorite` entry, allowing uploads
+from any creator without enabling that creator individually. Existing archives are not automatically
+backfilled. Posts contain only the video attachment, without a creator caption
+or TikTok link. Files above the cutoff, or rejected as oversized by Discord, are skipped
+without affecting the local archive.
+
+Default/dev mode runs a separate upload worker. `state/discord_uploads.json`
+persists queued jobs, attempts, confirmed message IDs, skipped files, and failures; it does
+not store webhook tokens. Jobs resume after restart and pause when their creator
+is disabled. Targeted `retry` mode queues completed videos for the next watcher
+run. Profile/Favorites copies sharing a webhook and thread upload only once;
+different destinations receive their own copy. Each video gets one upload attempt
+per destination. Network errors, server errors, rate limits, and other failures
+are recorded and never retried. Attempts are persisted before sending, so a crash
+or lost confirmation cannot trigger a repeated upload after restart. A crash before
+the request is sent can therefore leave a video unposted. Failed/skipped jobs are
+not automatically requeued by config changes.
+
+Changing a webhook does not backfill previously downloaded videos.
+For a forum/media channel, target an existing thread by appending
+`?thread_id=THREAD_ID` to its parent channel webhook URL.
+
 On the very first run, if no TikTok cookies are present, the app will open a browser window and walk you through logging in, then save cookies into `state/saved_cookies.json`. You can always run:
 ```bash
 cargo run login

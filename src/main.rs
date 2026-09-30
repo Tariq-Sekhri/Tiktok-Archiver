@@ -2,6 +2,7 @@
 pub mod browser;
 mod core;
 mod db;
+mod discord;
 mod discover;
 mod download;
 mod tray;
@@ -107,10 +108,12 @@ async fn main() {
             Log::critical_fail(msg.clone());
         }),
         RunMode::Default => {
+            discord::start_worker();
             tray::start();
             default_loop().await;
         }
         RunMode::Dev => {
+            discord::start_worker();
             tray::start();
             default_loop().await;
         }

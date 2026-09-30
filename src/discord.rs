@@ -1,0 +1,502 @@
+//! Optional per-creator Discord uploads. This worker never changes download status.
+use crate::db::{
+    atomic_write_text,
+    config::{load_config, DiscordUploadConfig},
+    logger::Log,
+    state_dir,
+    video::Video,
+};
+use anyhow::{anyhow, Context, Result};
+use reqwest::{
+    blocking::{multipart, Client},
+    StatusCode, Url,
+};
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::BTreeMap,
+    fs,
+    path::{Path, PathBuf},
+    sync::{Mutex, OnceLock},
+    time::Duration,
+};
+
+static QUEUE: OnceLock<Mutex<BTreeMap<String, UploadJob>>> = OnceLock::new();
+static WORKER: OnceLock<()> = OnceLock::new();
+
+#[derive(Clone, Serialize, Deserialize)]
+struct UploadJob {
+    id: i64,
+    username: String,
+    #[serde(default)]
+    upload_source: String,
+    url: String,
+    path: PathBuf,
+    status: UploadStatus,
+    attempts: u32,
+    message_id: Option<String>,
+}
+
+#[derive(Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum UploadStatus {
+    Pending,
+    Uploaded,
+    SkippedTooLarge,
+    Failed,
+}
+
+enum UploadResult {
+    Uploaded(String),
+    TooLarge,
+    Permanent(String),
+}
+
+fn queue_path() -> PathBuf {
+    state_dir().join("discord_uploads.json")
+}
+
+fn queue() -> Result<&'static Mutex<BTreeMap<String, UploadJob>>> {
+    if let Some(queue) = QUEUE.get() {
+        return Ok(queue);
+    }
+    let path = queue_path();
+    let jobs = if path.exists() {
+        serde_json::from_slice(&fs::read(path)?).context("read Discord upload queue")?
+    } else {
+        BTreeMap::new()
+    };
+    let _ = QUEUE.set(Mutex::new(jobs));
+    Ok(QUEUE.get().expect("queue initialized"))
+}
+
+fn save_queue(jobs: &BTreeMap<String, UploadJob>) -> Result<()> {
+    atomic_write_text(&queue_path(), &serde_json::to_string_pretty(jobs)?)
+}
+
+/// Only called for newly completed downloads/links, never an archive-wide backfill.
+pub fn enqueue_download(video: &Video) {
+    if let Err(error) = enqueue(video) {
+        Log::error(format!("Discord queue for video {}: {error:#}", video.id));
+    }
+}
+
+fn enqueue(video: &Video) -> Result<()> {
+    let config = load_config()?;
+    let source = upload_source(video);
+    let Some(user) = config
+        .discord_uploads
+        .get(source)
+        .filter(|user| user.enabled)
+    else {
+        return Ok(());
+    };
+    let key = upload_key(source, &user.webhook_url, video.id);
+    let path = video.file_path()?;
+    let mut jobs = queue()?
+        .lock()
+        .map_err(|_| anyhow!("Discord queue lock failed"))?;
+    if let Some(existing) = jobs.get_mut(&key) {
+        // Prefer the latest available copy if the creator/favorites copy moved.
+        if existing.status == UploadStatus::Pending && !existing.path.is_file() {
+            existing.path = path;
+            save_queue(&jobs)?;
+        }
+        return Ok(());
+    }
+    let mut updated = jobs.clone();
+    updated.insert(
+        key,
+        UploadJob {
+            id: video.id,
+            username: video.username.clone(),
+            upload_source: source.to_string(),
+            url: video.url.clone(),
+            path,
+            status: UploadStatus::Pending,
+            attempts: 0,
+            message_id: None,
+        },
+    );
+    save_queue(&updated)?;
+    *jobs = updated;
+    Ok(())
+}
+
+fn upload_source(video: &Video) -> &str {
+    if video.is_fav {
+        "favorite"
+    } else {
+        &video.username
+    }
+}
+
+fn can_attempt(job: &UploadJob, user: &DiscordUploadConfig) -> bool {
+    user.enabled && job.status == UploadStatus::Pending && job.attempts == 0
+}
+
+fn upload_key(source: &str, webhook: &str, id: i64) -> String {
+    // Deduplicate profile/Favorites copies only when they share a destination.
+    // Persist the webhook ID and optional thread ID, never its secret token.
+    match webhook_url(webhook) {
+        Ok(url) => {
+            let webhook_id = url.path_segments().unwrap().nth(2).unwrap();
+            let thread_id = url
+                .query_pairs()
+                .find(|(k, _)| k == "thread_id")
+                .map(|(_, value)| value.into_owned())
+                .unwrap_or_default();
+            format!("{webhook_id}:{thread_id}:{id}")
+        }
+        Err(_) => format!("{source}:{id}"),
+    }
+}
+
+pub fn start_worker() {
+    WORKER.get_or_init(|| {
+        std::thread::spawn(|| {
+            // A reqwest blocking client belongs on this dedicated OS thread.
+            let client = match Client::builder()
+                .timeout(Duration::from_secs(120))
+                .redirect(reqwest::redirect::Policy::none())
+                .build()
+            {
+                Ok(client) => client,
+                Err(_) => {
+                    Log::error("Could not initialize Discord HTTP client".into());
+                    return;
+                }
+            };
+            loop {
+                if let Err(error) = process_next(&client) {
+                    Log::error(format!("Discord upload worker: {error:#}"));
+                    std::thread::sleep(Duration::from_secs(60));
+                } else {
+                    std::thread::sleep(Duration::from_secs(5));
+                }
+            }
+        });
+    });
+}
+
+fn process_next(client: &Client) -> Result<()> {
+    let config = load_config()?;
+    // Do not even create Discord state when all users are disabled.
+    if !config.discord_uploads.values().any(|user| user.enabled) {
+        return Ok(());
+    }
+    let selected = {
+        let jobs = queue()?
+            .lock()
+            .map_err(|_| anyhow!("Discord queue lock failed"))?;
+        jobs.iter().find_map(|(key, job)| {
+            let source = if job.upload_source.is_empty() {
+                &job.username
+            } else {
+                &job.upload_source
+            };
+            let user = config.discord_uploads.get(source)?;
+            can_attempt(job, user).then(|| (key.clone(), job.clone(), user.clone()))
+        })
+    };
+    let Some((key, mut job, user)) = selected else {
+        return Ok(());
+    };
+    // Persist the attempt BEFORE sending. A crash or lost response must never
+    // cause this video to be sent a second time, even after restart.
+    job.attempts = 1;
+    job.status = UploadStatus::Failed;
+    {
+        let mut jobs = queue()?
+            .lock()
+            .map_err(|_| anyhow!("Discord queue lock failed"))?;
+        let mut updated = jobs.clone();
+        updated.insert(key.clone(), job.clone());
+        save_queue(&updated)?;
+        *jobs = updated;
+    }
+    let result = match upload_file(client, &user, &job.path, config.discord_max_upload_bytes) {
+        Ok(result) => result,
+        Err(error) => UploadResult::Permanent(format!("attachment preparation failed: {error:#}")),
+    };
+    match result {
+        UploadResult::Uploaded(message_id) => {
+            Log::info(format!(
+                "Discord uploaded video {} (@{}), message {message_id}",
+                job.id, job.username
+            ));
+            job.message_id = Some(message_id);
+            job.status = UploadStatus::Uploaded;
+        }
+        UploadResult::TooLarge => {
+            job.status = UploadStatus::SkippedTooLarge;
+            Log::info(format!(
+                "Discord skipped oversized video {} (@{})",
+                job.id, job.username
+            ));
+        }
+        UploadResult::Permanent(reason) => {
+            job.status = UploadStatus::Failed;
+            Log::error(format!(
+                "Discord video {} (@{}): {reason}",
+                job.id, job.username
+            ));
+        }
+    }
+    let mut jobs = queue()?
+        .lock()
+        .map_err(|_| anyhow!("Discord queue lock failed"))?;
+    // Keep confirmed success in memory even if persisting the receipt fails.
+    jobs.insert(key, job);
+    save_queue(&jobs)
+}
+
+fn webhook_url(raw: &str) -> Result<Url> {
+    // Never include a secret webhook URL in an error or HTTP redirect.
+    let mut url = Url::parse(raw).map_err(|_| anyhow!("invalid Discord webhook URL"))?;
+    let segments = url
+        .path_segments()
+        .map(|s| s.collect::<Vec<_>>())
+        .unwrap_or_default();
+    if url.scheme() != "https"
+        || url.host_str() != Some("discord.com")
+        || url.port().is_some()
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || segments.len() != 4
+        || segments[0] != "api"
+        || segments[1] != "webhooks"
+        || segments[2].is_empty()
+        || !segments[2].bytes().all(|b| b.is_ascii_digit())
+        || segments[3].is_empty()
+    {
+        return Err(anyhow!(
+            "expected https://discord.com/api/webhooks/ID/TOKEN"
+        ));
+    }
+    // Retain thread_id supplied in the URL for existing thread targets.
+    let query = url
+        .query_pairs()
+        .filter(|(name, _)| name != "wait")
+        .map(|(name, value)| (name.into_owned(), value.into_owned()))
+        .collect::<Vec<_>>();
+    url.set_query(None);
+    url.query_pairs_mut()
+        .extend_pairs(query)
+        .append_pair("wait", "true");
+    url.set_fragment(None);
+    Ok(url)
+}
+
+fn upload_file(
+    client: &Client,
+    user: &DiscordUploadConfig,
+    path: &Path,
+    max_bytes: u64,
+) -> Result<UploadResult> {
+    let url = match webhook_url(&user.webhook_url) {
+        Ok(url) => url,
+        Err(_) => {
+            return Ok(UploadResult::Permanent(
+                "invalid or missing webhook URL".into(),
+            ))
+        }
+    };
+    let bytes = match fs::metadata(path) {
+        Ok(metadata) => metadata.len(),
+        Err(_) => {
+            return Ok(UploadResult::Permanent(
+                "video attachment is missing or unreadable".into(),
+            ))
+        }
+    };
+    if bytes > max_bytes {
+        return Ok(UploadResult::TooLarge);
+    }
+    let file = match multipart::Part::file(path) {
+        Ok(file) => file.mime_str("video/mp4")?,
+        Err(_) => {
+            return Ok(UploadResult::Permanent(
+                "cannot open video attachment".into(),
+            ))
+        }
+    };
+    let payload = serde_json::json!({
+        "allowed_mentions": {"parse": []}
+    });
+    let form = multipart::Form::new()
+        .text("payload_json", payload.to_string())
+        .part("files[0]", file);
+    let response = match client.post(url).multipart(form).send() {
+        Ok(response) => response,
+        Err(error) => return Ok(UploadResult::Permanent(error.without_url().to_string())),
+    };
+    let status = response.status();
+    // Do not log response bodies: they can contain request data.
+    let body: serde_json::Value = match response.json() {
+        Ok(body) => body,
+        Err(error) if status.is_success() => {
+            return Ok(UploadResult::Permanent(error.without_url().to_string()))
+        }
+        Err(_) => serde_json::Value::Null,
+    };
+    if status.is_success() {
+        return match body.get("id").and_then(|v| v.as_str()) {
+            Some(id) => Ok(UploadResult::Uploaded(id.to_string())),
+            None => Ok(UploadResult::Permanent(
+                "Discord response missing message ID".into(),
+            )),
+        };
+    }
+    if status == StatusCode::PAYLOAD_TOO_LARGE
+        || body.get("code").and_then(|v| v.as_u64()) == Some(40005)
+    {
+        return Ok(UploadResult::TooLarge);
+    }
+    if status == StatusCode::TOO_MANY_REQUESTS {
+        return Ok(UploadResult::Permanent(
+            "rate limited; not retrying this video".into(),
+        ));
+    }
+    Ok(UploadResult::Permanent(format!(
+        "HTTP {status}; check webhook and channel settings"
+    )))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn existing_configs_and_per_user_flags_default_off() {
+        let config: crate::db::config::Config =
+            serde_yaml::from_str("accounts: [alice]\ndownload_dir: downloads\n").unwrap();
+        assert!(config.discord_uploads.is_empty());
+        assert_eq!(config.discord_max_upload_bytes, 10_000_000);
+        let user: DiscordUploadConfig = serde_yaml::from_str("webhook_url: placeholder\n").unwrap();
+        assert!(!user.enabled);
+    }
+
+    #[test]
+    fn favorites_route_independently_and_shared_destinations_deduplicate() {
+        let mut video = Video::new(
+            "https://www.tiktok.com/@other/video/123".into(),
+            123,
+            "other".into(),
+        );
+        assert_eq!(upload_source(&video), "other");
+        video.is_fav = true;
+        assert_eq!(upload_source(&video), "favorite");
+        let webhook = "https://discord.com/api/webhooks/456/secret";
+        assert_eq!(
+            upload_key("favorite", webhook, 123),
+            upload_key("other", webhook, 123)
+        );
+        assert_ne!(
+            upload_key("favorite", webhook, 123),
+            upload_key("other", "https://discord.com/api/webhooks/789/secret", 123)
+        );
+        assert!(!upload_key("favorite", webhook, 123).contains("secret"));
+    }
+
+    #[test]
+    fn attempted_and_failed_uploads_are_never_eligible_after_restart() {
+        let user = DiscordUploadConfig {
+            enabled: true,
+            webhook_url: String::new(),
+        };
+        let mut job = UploadJob {
+            id: 123,
+            username: "alice".into(),
+            upload_source: "favorite".into(),
+            url: String::new(),
+            path: PathBuf::from("video.mp4"),
+            status: UploadStatus::Pending,
+            attempts: 0,
+            message_id: None,
+        };
+        assert!(can_attempt(&job, &user));
+        assert!(!can_attempt(&job, &DiscordUploadConfig::default()));
+        // Includes legacy pending jobs that had already failed an attempt.
+        job.attempts = 1;
+        assert!(!can_attempt(&job, &user));
+        job.status = UploadStatus::Failed;
+        let restarted: UploadJob =
+            serde_json::from_str(&serde_json::to_string(&job).unwrap()).unwrap();
+        assert!(!can_attempt(&restarted, &user));
+    }
+
+    #[test]
+    fn webhook_validation_preserves_thread_and_requires_confirmation() {
+        let url =
+            webhook_url("https://discord.com/api/webhooks/123/token?thread_id=456&wait=false")
+                .unwrap();
+        assert!(url
+            .query_pairs()
+            .any(|(k, v)| k == "thread_id" && v == "456"));
+        assert!(url.query_pairs().any(|(k, v)| k == "wait" && v == "true"));
+        assert!(!url.query_pairs().any(|(k, v)| k == "wait" && v == "false"));
+        assert!(webhook_url("https://example.com/api/webhooks/123/token").is_err());
+        assert!(webhook_url("http://discord.com/api/webhooks/123/token").is_err());
+    }
+
+    #[test]
+    #[ignore = "posts one real video; requires explicitly provided webhook and file"]
+    fn live_webhook_upload() {
+        let user = DiscordUploadConfig {
+            enabled: true,
+            webhook_url: std::env::var("TTA_DISCORD_TEST_WEBHOOK").expect("test webhook"),
+        };
+        let path = PathBuf::from(std::env::var("TTA_DISCORD_TEST_FILE").expect("test file"));
+        let client = Client::builder()
+            .timeout(Duration::from_secs(120))
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap();
+        let destination: serde_json::Value = client
+            .get(webhook_url(&user.webhook_url).unwrap())
+            .send()
+            .map_err(|e| e.without_url())
+            .expect("read webhook destination")
+            .error_for_status()
+            .map_err(|e| e.without_url())
+            .expect("webhook exists")
+            .json()
+            .map_err(|e| e.without_url())
+            .expect("webhook JSON");
+        match upload_file(&client, &user, &path, 10_000_000).unwrap() {
+            UploadResult::Uploaded(id) => {
+                let mut receipt_url = webhook_url(&user.webhook_url).unwrap();
+                receipt_url.set_query(None);
+                receipt_url.set_path(&format!("{}/messages/{id}", receipt_url.path()));
+                let receipt: serde_json::Value = client
+                    .get(receipt_url)
+                    .send()
+                    .map_err(|e| e.without_url())
+                    .expect("read uploaded message")
+                    .error_for_status()
+                    .map_err(|e| e.without_url())
+                    .expect("message exists")
+                    .json()
+                    .map_err(|e| e.without_url())
+                    .expect("message JSON");
+                let attachments = receipt["attachments"].as_array().expect("attachments");
+                println!(
+                    "Discord confirmed message_id={id}; attachment={}; bytes={}; channel={}",
+                    path.file_name().unwrap().to_string_lossy(),
+                    fs::metadata(&path).unwrap().len(),
+                    receipt["channel_id"]
+                );
+                assert_eq!(attachments.len(), 1);
+                assert_eq!(
+                    attachments[0]["size"].as_u64(),
+                    Some(fs::metadata(&path).unwrap().len())
+                );
+                assert_eq!(receipt["channel_id"], destination["channel_id"]);
+            }
+            UploadResult::TooLarge => panic!("random test video was oversized"),
+            UploadResult::Permanent(reason) => {
+                panic!("upload failed: {reason}")
+            }
+        }
+    }
+}

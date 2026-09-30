@@ -1,6 +1,7 @@
 use crate::db::ensure_file;
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -17,6 +18,23 @@ pub struct Config {
     /// included: it frequently returns a low-resolution variant.
     #[serde(default = "default_download_providers")]
     pub download_providers: Vec<String>,
+    /// Omitted users and omitted enabled flags never upload.
+    #[serde(default)]
+    pub discord_uploads: HashMap<String, DiscordUploadConfig>,
+    #[serde(default = "default_discord_max_upload_bytes")]
+    pub discord_max_upload_bytes: u64,
+}
+
+#[derive(Clone, Default, Serialize, Deserialize)]
+pub struct DiscordUploadConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub webhook_url: String,
+}
+
+fn default_discord_max_upload_bytes() -> u64 {
+    10_000_000
 }
 
 fn default_poll_accounts() -> bool {

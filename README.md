@@ -117,6 +117,8 @@ Each poll cycle:
 
 Each completed file is written as a partial file, checked for a valid MP4 container, then moved into place. Failed downloads retain durable retry state and are paused after the configured failure threshold.
 
+Valid videos are saved regardless of resolution. Their actual width and height are persisted in `state/seen_videos.json`, so future quality comparisons can use any threshold without migrating stored quality labels.
+
 If every poll cycle fails 5 times in a row, the critical failure is first recorded durably and the Chrome processes using this archiver's `state/tiktok_profile` are terminated. The process then exits so PM2 can restart it. If another critical failure occurs before a successful poll, the app also shows a Windows critical-error message.
 
 ### Running in the background (PM2)

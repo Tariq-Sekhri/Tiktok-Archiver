@@ -14,8 +14,6 @@ use std::time::{Duration, Instant};
 const BETWEEN_VIDEO_DELAY: Duration = Duration::from_secs(12);
 const MIN_VIDEO_BYTES: u64 = 1024;
 const PROVIDER_DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(75);
-const MIN_HD_WIDTH: u16 = 720;
-const MIN_HD_HEIGHT: u16 = 1280;
 
 #[derive(Clone, Copy, Debug)]
 enum DownloadProvider {
@@ -306,7 +304,7 @@ fn download_video_from_provider(
 }
 
 /// Runs the observed TTSave flow: paste URL, Search, then its own Download
-/// Video link. The resulting MP4 is accepted only when it is at least 720x1280.
+/// Video link. Valid MP4s are kept at their supplied resolution.
 fn download_video_from_ttsave(
     session: &BrowserSession,
     video_url: &str,
@@ -368,15 +366,9 @@ fn download_video_from_ttsave(
     validate_mp4(&downloaded, bytes)?;
     let (width, height) = mp4_dimensions(&downloaded)?
         .ok_or_else(|| anyhow!("TTSave MP4 has no readable video dimensions"))?;
-    let low_quality = width.min(height) < MIN_HD_WIDTH || width.max(height) < MIN_HD_HEIGHT;
-    if low_quality {
-        return Err(anyhow!(
-            "TTSave returned low quality {width}x{height}; expected at least {MIN_HD_WIDTH}x{MIN_HD_HEIGHT}"
-        ));
-    }
     fs::rename(&downloaded, target).context("publish completed TTSave MP4")?;
     Log::info(format!(
-        "[ttsave-download] video {video_id}: archived HD {width}x{height}, {bytes} bytes"
+        "[ttsave-download] video {video_id}: archived {width}x{height}, {bytes} bytes"
     ));
     Ok(bytes)
 }

@@ -51,7 +51,7 @@ pub fn load_config() -> Result<Config> {
     Ok(serde_yaml::from_reader(&file)?)
 }
 
-fn config_file() -> Result<PathBuf> {
+pub fn config_file() -> Result<PathBuf> {
     let dir = if cfg!(debug_assertions) {
         env::var("CARGO_MANIFEST_DIR")
             .map(PathBuf::from)

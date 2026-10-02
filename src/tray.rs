@@ -13,7 +13,7 @@ use tray_icon::{
 };
 
 use crate::db::{
-    config::{load_config, load_tracked_accounts},
+    config::{config_file, load_config, load_tracked_accounts},
     tray_state,
 };
 
@@ -46,48 +46,23 @@ fn run() {
 
     let menu = Menu::new();
     let account_heading = MenuItem::new("Tracked users", false, None);
-    let mut account_items = if load_config()
-        .map(|config| config.download_fav)
-        .unwrap_or(false)
-    {
-        vec![(
-            "fav".to_string(),
-            MenuItem::with_id("account:fav", "fav | 0", true, None),
-        )]
-    } else {
-        Vec::new()
-    };
-    account_items.extend(
-        load_tracked_accounts()
-            .unwrap_or_default()
-            .into_iter()
-            .map(|username| {
-                let visible_name = username.trim_start_matches('@').to_string();
-                let item = MenuItem::with_id(
-                    format!("account:{visible_name}"),
-                    format!("{visible_name} | 0"),
-                    true,
-                    None,
-                );
-                (visible_name, item)
-            }),
-    );
+    let mut account_items = Vec::new();
     let status_item = MenuItem::with_id("status", "Polling: running", false, None);
+    let config_item = MenuItem::with_id("config", "Open config.yaml in Notepad", true, None);
     let restart_item = MenuItem::with_id("restart", "Restart TTA", true, None);
     let stop_item = MenuItem::with_id("stop", "Stop TTA", true, None);
     let start_item = MenuItem::with_id("start", "Start TTA", false, None);
 
     let _ = menu.append(&account_heading);
-    for (_, item) in &account_items {
-        let _ = menu.append(item);
-    }
     let _ = menu.append_items(&[
         &PredefinedMenuItem::separator(),
         &status_item,
+        &config_item,
         &restart_item,
         &stop_item,
         &start_item,
     ]);
+    sync_account_items(&menu, &mut account_items);
 
     let mut tray_icon: Option<TrayIcon> = None;
     event_loop.run(move |event, _, control_flow| {
@@ -109,6 +84,7 @@ fn run() {
                     }
                 };
                 if let Some(icon) = tray_icon.as_ref() {
+                    sync_account_items(&menu, &mut account_items);
                     // Show the exact same menu for either button, so the icon
                     // acts as a toggle: the next click dismisses the open menu.
                     unsafe { menu.attach_menu_subclass_for_hwnd(icon.window_handle() as isize) };
@@ -135,6 +111,9 @@ fn run() {
                     let _ = tray_state::clear_unread_downloads();
                     refresh_menu(icon, &account_items, &status_item, &stop_item, &start_item);
                 }
+            }
+            Event::UserEvent(UserEvent::Menu(event)) if event.id == config_item.id() => {
+                open_config();
             }
             Event::UserEvent(UserEvent::Menu(event)) if event.id == restart_item.id() => {
                 // PM2 owns the deployed process. A non-zero exit makes it replace
@@ -164,12 +143,64 @@ fn run() {
             }
             Event::NewEvents(StartCause::ResumeTimeReached { .. }) => {
                 if let Some(icon) = tray_icon.as_ref() {
+                    sync_account_items(&menu, &mut account_items);
                     refresh_menu(icon, &account_items, &status_item, &stop_item, &start_item);
                 }
             }
             _ => {}
         }
     });
+}
+
+/// Keep the clickable tray rows in lockstep with the accounts the poller sees.
+/// The poller reloads config.yaml between cycles, so a one-time tray menu made
+/// newly enabled accounts invisible (and left disabled ones clickable) until a
+/// full app restart.
+fn sync_account_items(menu: &Menu, account_items: &mut Vec<(String, MenuItem)>) {
+    let desired_accounts = configured_tray_accounts();
+    if account_items
+        .iter()
+        .map(|(username, _)| username)
+        .eq(desired_accounts.iter())
+    {
+        return;
+    }
+
+    for (_, item) in account_items.drain(..) {
+        let _ = menu.remove(&item);
+    }
+
+    for (position, username) in desired_accounts.into_iter().enumerate() {
+        let item = MenuItem::with_id(
+            format!("account:{username}"),
+            format!("{username} | 0"),
+            true,
+            None,
+        );
+        // Position zero is the heading. Keep account rows directly below it,
+        // ahead of the status and process controls.
+        let _ = menu.insert(&item, position + 1);
+        account_items.push((username, item));
+    }
+}
+
+fn configured_tray_accounts() -> Vec<String> {
+    let mut accounts = if load_config()
+        .map(|config| config.download_fav)
+        .unwrap_or(false)
+    {
+        vec!["fav".to_string()]
+    } else {
+        Vec::new()
+    };
+    accounts.extend(
+        load_tracked_accounts()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|username| username.trim().trim_start_matches('@').to_string())
+            .filter(|username| !username.is_empty()),
+    );
+    accounts
 }
 
 fn refresh_menu(
@@ -196,6 +227,16 @@ fn refresh_menu(
     start_item.set_enabled(!state.polling_enabled);
     let _ = tray_icon.set_tooltip(Some(format!("TTA — {unread_total} new video(s)")));
     let _ = tray_icon.set_icon(Some(icon_for(unread_total)));
+}
+
+fn open_config() {
+    let result = config_file().and_then(|path| {
+        Command::new("notepad.exe").arg(path).spawn()?;
+        Ok(())
+    });
+    if let Err(error) = result {
+        crate::db::logger::Log::error(format!("Could not open config.yaml in Notepad: {error:#}"));
+    }
 }
 
 fn open_tms_folder(username: &str) {

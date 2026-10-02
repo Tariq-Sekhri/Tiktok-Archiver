@@ -66,6 +66,7 @@ struct Runtime {
     wanted_watch: bool,
     stopping: bool,
     quitting: bool,
+    updating: bool,
     phase: String,
     login_ready: bool,
     last_success: Option<String>,
@@ -83,6 +84,7 @@ impl Default for Runtime {
             wanted_watch: false,
             stopping: false,
             quitting: false,
+            updating: false,
             phase: "Ready when you are".into(),
             login_ready: false,
             last_success: None,
@@ -518,6 +520,9 @@ fn engine_action(
             "start" | "resume" | "check" | "restart" | "stop"
         );
         let mut runtime = state.runtime.lock().unwrap();
+        if runtime.updating {
+            bail!("An update is installing. Please wait.");
+        }
         match action.as_str() {
             "start" | "resume" => {
                 if !has_session(&state.root) {
@@ -846,6 +851,9 @@ fn supervise(app: AppHandle) {
             }
             let _ = app.emit("archiver-refresh", ());
         }
+        if runtime.updating {
+            continue;
+        }
         if runtime.child.is_none() {
             if runtime.quitting {
                 drop(runtime);
@@ -877,12 +885,47 @@ fn supervise(app: AppHandle) {
     }
 }
 
+// Hold the worker at a safe boundary before Tauri replaces the desktop executable.
+// Persisted watcher preferences are untouched, so the next launch resumes normally.
+pub(crate) fn prepare_update(app: &AppHandle) -> GuiResult<()> {
+    let state = app.state::<Desktop>();
+    {
+        let mut runtime = state.runtime.lock().unwrap();
+        if runtime.quitting || runtime.pending.is_some() {
+            return Err("Wait for the queued operation to finish before updating".into());
+        }
+        runtime.updating = true;
+        if let Err(error) = request_stop(&state, &mut runtime) {
+            runtime.updating = false;
+            return Err(error.to_string());
+        }
+    }
+    let deadline = Instant::now() + Duration::from_secs(300);
+    loop {
+        if state.runtime.lock().unwrap().child.is_none() {
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            cancel_update(app);
+            return Err(
+                "The current operation is still running. Try updating when it finishes.".into(),
+            );
+        }
+        thread::sleep(Duration::from_millis(250));
+    }
+}
+pub(crate) fn cancel_update(app: &AppHandle) {
+    app.state::<Desktop>().runtime.lock().unwrap().updating = false;
+}
+
 pub fn run() {
     let builder = tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, _, _| show_main(app)))
         .plugin(tauri_plugin_autostart::init(tauri_plugin_autostart::MacosLauncher::LaunchAgent, Some(vec!["--background"])))
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_updater::Builder::new().build())
+        .manage(crate::updates::Updates::default())
         .setup(|app| {
             let root = if cfg!(debug_assertions) { app.path().app_local_data_dir()?.join("development") } else { app.path().app_local_data_dir()? };
             fs::create_dir_all(root.join("state"))?; fs::create_dir_all(root.join("control"))?;
@@ -924,7 +967,7 @@ pub fn run() {
                 else { let _ = window.app_handle().emit("archiver-request-quit", ()); }
             }
         })
-        .invoke_handler(tauri::generate_handler![snapshot, save_config, save_preferences, engine_action, sign_out, get_config_yaml, save_config_yaml, open_location, read_logs, export_diagnostics, get_notes, save_notes]);
+        .invoke_handler(tauri::generate_handler![snapshot, save_config, save_preferences, engine_action, sign_out, get_config_yaml, save_config_yaml, open_location, read_logs, export_diagnostics, get_notes, save_notes, crate::updates::update_status, crate::updates::check_update, crate::updates::install_update]);
     builder
         .run(tauri::generate_context!())
         .expect("Could not launch TikTok Archiver");

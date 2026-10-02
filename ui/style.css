@@ -1314,3 +1314,30 @@ footer span {
   color: #a89ab9;
   font-size: 12px;
 }
+.update-card {
+  border: 1px solid var(--border, #ded9ea);
+  border-radius: 16px;
+  padding: 20px;
+  margin-bottom: 20px;
+  background: var(--surface, #fff);
+}
+.update-notes {
+  white-space: pre-wrap;
+  max-height: 220px;
+  overflow: auto;
+}
+.update-card progress {
+  width: 100%;
+  accent-color: #7950d6;
+}
+.update-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 2000;
+  background: #171220a6;
+  display: grid;
+  place-items: center;
+}
+.update-overlay .update-card {
+  width: min(520px, 90vw);
+}

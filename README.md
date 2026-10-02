@@ -35,7 +35,7 @@ Use `npm run tauri -- info` to inspect the toolchain.
   Notes autosave, flush before quitting, and keep the previous save on disk.
   There is no import feature; subsequent edits only affect the app's notes.
 - Settings: reconnect/sign out, download folder, Windows startup, close-to-tray,
-  and visible-browser troubleshooting.
+  visible-browser troubleshooting, and signed in-app updates.
 - Advanced: validated YAML editing, provider selection/order, detailed logs,
   sanitized diagnostic export, exact-video retry, and Favorites cache recovery.
 
@@ -75,6 +75,42 @@ Public-release signing and automatic updates still need release infrastructure.
 Saved TikTok cookies and webhook settings currently retain the engine's local JSON/YAML
 storage format; don't share those files. Export diagnostics omits configuration,
 cookies, and browser profiles and removes configured webhook secrets from log text.
+
+### Signed desktop updates
+
+The desktop follows Time Tracker's Tauri updater flow: check on startup, show an
+available version and release notes, and offer manual checking in Settings.
+Install is explicit. Todo notes are saved first; downloads are signature-verified,
+then the current worker finishes before the installer runs and restarts the app.
+Videos, cookies, notes, startup settings, and watcher preferences remain in app data.
+No PM2 executable or legacy configuration is involved.
+
+Desktop updates use the fixed `desktop-latest` GitHub release channel, independent
+of the command-line `latest` release. Before the first desktop release exists,
+Settings may show that the update check could not complete.
+
+For a signed local build:
+
+```powershell
+$env:TAURI_SIGNING_PRIVATE_KEY = Join-Path $env:USERPROFILE '.tauri\tiktok-archiver.key'
+$env:TAURI_SIGNING_PRIVATE_KEY_PASSWORD = ''
+npm run desktop:build
+```
+
+The private key is kept outside this repository. Back it up securely; future
+updates must use the same key. Only its public key is committed.
+`npm run desktop:build` also finds this local key automatically, or produces an
+unsigned review installer when no signing key is available.
+`scripts/configure-updater-signing.ps1` explicitly uploads that key to this repo's
+`TAURI_SIGNING_PRIVATE_KEY` GitHub secret without printing it. For password-protected
+keys, also configure `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`.
+
+Normal `2.0` pushes produce unsigned review installers. To publish an update,
+bump the versions in `src-tauri/tauri.conf.json`, `src-tauri/Cargo.toml`, root
+`Cargo.toml`, and `package.json` (refresh their lockfiles), then manually run
+**Publish signed desktop update** on branch `2.0`. It signs the installer and
+publishes `.sig` and `latest.json` assets using `tauri-apps/tauri-action`.
+Publishing does not deploy to PM2. Users on the same version see no update.
 
 ## Original command-line archiver
 Minimal TikTok account watcher and downloader written in Rust (v2.0.0).

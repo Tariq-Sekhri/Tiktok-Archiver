@@ -24,7 +24,7 @@ jobs:
       - run: npm ci
       - run: npm run test:migration
       - run: npm run test:desktop
-      - run: npm run desktop:build
+      - run: npm run desktop:build -- --config src-tauri/tauri.unsigned.conf.json
       - uses: actions/upload-artifact@v4
         with:
           name: tiktok-archiver-desktop-2.0-windows

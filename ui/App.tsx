@@ -7,6 +7,7 @@ import {
 } from "react";
 import { invoke, convertFileSrc, isTauri } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
+import { getVersion } from "@tauri-apps/api/app";
 import { open, save, confirm } from "@tauri-apps/plugin-dialog";
 import {
   Archive,
@@ -41,6 +42,7 @@ import {
 } from "lucide-react";
 import type { Config, Preferences, Snapshot, Video } from "./types";
 import Todo from "./Todo";
+import Updates from "./Updates";
 import icon from "../assets/tta-tray-icon.svg";
 
 type Page =
@@ -153,6 +155,15 @@ function Section({
       {children}
     </section>
   );
+}
+function AppVersion() {
+  const [version, setVersion] = useState("");
+  useEffect(() => {
+    void getVersion()
+      .then(setVersion)
+      .catch(() => {});
+  }, []);
+  return <>{version}</>;
 }
 export default function App() {
   const [data, setData] = useState<Snapshot>();
@@ -325,7 +336,9 @@ export default function App() {
               <CircleHelp size={16} />
               Setup guide <ChevronRight size={15} />
             </button>
-            <small className="version">Desktop 2.0.0</small>
+            <small className="version">
+              Desktop <AppVersion />
+            </small>
           </div>
         </aside>
         <main>
@@ -391,6 +404,7 @@ export default function App() {
                 afterward.
               </div>
             )}
+            <Updates settings={page === "Settings"} flushRef={flushNotes} />
             {page === "Library" && (
               <>
                 <div className="page-heading">
@@ -1358,7 +1372,9 @@ function SettingsPage({
         </button>
       </Section>
       <Section title="About your archive">
-        <p>TikTok Archiver 2.0.0 · Windows desktop</p>
+        <p>
+          TikTok Archiver <AppVersion /> · Windows desktop
+        </p>
         <p>
           The app uses your local Chrome session for discovery and public
           downloader services for video files. An optional Discord connection

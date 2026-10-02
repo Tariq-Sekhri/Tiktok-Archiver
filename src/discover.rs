@@ -25,7 +25,11 @@ pub async fn login() -> Result<()> {
         println!("continuing will wipe current cookies");
         println!("Press Enter To Continue:");
         let mut asd = String::new();
-        io::stdin().read_line(&mut asd)?;
+        // The desktop cancels by closing stdin so this browser can drop cleanly.
+        // Interactive terminal Enter still follows the original login flow.
+        if io::stdin().read_line(&mut asd)? == 0 {
+            return Err(anyhow!("Sign-in cancelled"));
+        }
         clear_tiktok_profile()?;
     }
 
@@ -33,7 +37,10 @@ pub async fn login() -> Result<()> {
     println!("Log in in the browser window, then wait until you see your feed.");
     println!("Press Enter here to save your cookies.");
     let mut asd = String::new();
-    io::stdin().read_line(&mut asd)?;
+    // EOF is cancellation, not permission to save an unfinished desktop login.
+    if io::stdin().read_line(&mut asd)? == 0 {
+        return Err(anyhow!("Sign-in cancelled"));
+    }
 
     session
         .tab()?

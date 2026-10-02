@@ -37,6 +37,12 @@ fn ensure_state_dir(state_dir: &Path) {
 }
 //v1
 pub fn state_dir() -> PathBuf {
+    // Only the Tauri adapter sets this override; PM2 retains its adjacent state.
+    if let Some(root) = std::env::var_os("TTA_DATA_DIR") {
+        let desktop_state = PathBuf::from(root).join("state");
+        ensure_state_dir(&desktop_state);
+        return desktop_state;
+    }
     if cfg!(debug_assertions) {
         let manifest_state = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("state");
         ensure_state_dir(&manifest_state);

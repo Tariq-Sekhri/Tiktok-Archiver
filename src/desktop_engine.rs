@@ -1,0 +1,58 @@
+//! Desktop adapter: reuse the existing modules, with no replacement downloader.
+//! Workers run in their own process because the original engine exits on fatal errors.
+pub mod browser;
+pub mod core;
+pub mod db;
+pub mod discord;
+pub mod discover;
+pub mod download;
+
+use std::sync::OnceLock;
+pub static DEV_MODE: OnceLock<bool> = OnceLock::new();
+#[derive(Debug)]
+pub enum RunMode {
+    Login,
+    Default,
+    Dev,
+    Retry(Vec<i64>),
+    RecheckFavorites(Vec<i64>),
+}
+
+fn print_how_to_use_and_exit(reason: &str) -> ! {
+    db::logger::Log::critical_fail(reason.to_string());
+}
+
+/// The desktop provides login confirmation through the child's stdin; the
+/// original login flow and session validation remain the authority.
+pub fn run_worker(args: &[String]) -> anyhow::Result<()> {
+    let mode = args.first().map(String::as_str).unwrap_or("watch");
+    let ids = || -> anyhow::Result<Vec<i64>> {
+        let values = args
+            .iter()
+            .skip(1)
+            .map(|s| s.parse())
+            .collect::<Result<Vec<_>, _>>()?;
+        anyhow::ensure!(!values.is_empty(), "Choose at least one video ID");
+        Ok(values)
+    };
+    let _ = DEV_MODE.set(mode == "dev" || mode == "retry");
+    let runtime = tokio::runtime::Runtime::new()?;
+    runtime.block_on(async {
+        match mode {
+            "login" => discover::login().await,
+            "retry" => core::retry_videos(&ids()?),
+            "recheck-favorites" => discover::reset_favorite_cache(&ids()?).map(|_| ()),
+            "watch" | "dev" => {
+                let cookies = browser::load_cookie_params()?;
+                anyhow::ensure!(
+                    browser::cookie_params_have_session(&cookies),
+                    "Sign into TikTok from Settings before starting the watcher"
+                );
+                discord::start_worker();
+                core::default_loop().await;
+                Ok(())
+            }
+            _ => anyhow::bail!("Unknown worker operation"),
+        }
+    })
+}

@@ -52,6 +52,12 @@ pub fn load_config() -> Result<Config> {
 }
 
 pub fn config_file() -> Result<PathBuf> {
+    // Tauri opts into a per-user data root. Legacy CLI/PM2 paths stay unchanged.
+    if let Some(root) = env::var_os("TTA_DATA_DIR") {
+        let path = PathBuf::from(root).join("config.yaml");
+        ensure_file(&path, "accounts: []\ndownload_dir: downloads\n")?;
+        return Ok(path);
+    }
     let dir = if cfg!(debug_assertions) {
         env::var("CARGO_MANIFEST_DIR")
             .map(PathBuf::from)

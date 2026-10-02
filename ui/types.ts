@@ -1,0 +1,55 @@
+export interface Config {
+  accounts: string[];
+  download_dir: string;
+  download_fav: boolean;
+  poll_accounts: boolean;
+  download_providers: string[];
+  discord_max_upload_bytes: number;
+  discord_uploads: Record<string, { enabled: boolean; webhook_url: string }>;
+}
+export interface Preferences {
+  setup_complete: boolean;
+  watcher_enabled: boolean;
+  close_to_tray: boolean;
+  visible_browser: boolean;
+}
+export interface Video {
+  id: string;
+  creator: string;
+  source: string;
+  favorite: boolean;
+  url: string;
+  status: "downloaded" | "pending" | "failed" | "missing";
+  resolution?: { width: number; height: number };
+  downloaded_at?: string;
+  path: string;
+  bytes: number;
+  available: boolean;
+}
+export interface Activity {
+  time: string;
+  level: string;
+  message: string;
+}
+export interface Snapshot {
+  config: Config;
+  preferences: Preferences;
+  autostart: boolean;
+  connected: boolean;
+  chrome_available: boolean;
+  data_dir: string;
+  videos: Video[];
+  total_bytes: number;
+  worker_running: boolean;
+  worker_mode: string;
+  pending_mode?: string;
+  stopping: boolean;
+  phase: string;
+  login_ready: boolean;
+  last_success?: string;
+  last_error?: string;
+  paused: boolean;
+  activity: Activity[];
+  uploads: Record<string, unknown>;
+  health: Record<string, unknown>;
+}

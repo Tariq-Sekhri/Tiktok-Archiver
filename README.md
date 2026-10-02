@@ -1,4 +1,82 @@
-## Tiktok Archiver
+# TikTok Archiver desktop 2.0
+
+The `2.0` branch adds a Tauri desktop app around the existing Rust archiver.
+The desktop does not replace, deploy to, or restart an existing PM2 installation.
+
+### Desktop development
+
+Requires Windows, Google Chrome, Node.js, Rust, and the Tauri Windows prerequisites
+(Visual Studio C++ build tools and WebView2).
+
+```powershell
+npm ci
+.\start.ps1
+# or: npm start
+```
+
+Build a Windows installer with `npm run desktop:build` or `.\start.ps1 -Build`.
+The installer is under `src-tauri/target/release/bundle/nsis/`.
+Use `npm run tauri -- info` to inspect the toolchain.
+
+### Desktop screens
+
+- Setup: connect TikTok in Chrome, save the session with a button, select a folder,
+  add creators, enable Favorites, and choose whether to start with Windows.
+  Setup can be closed and reopened without signing in.
+- Library: browse and filter discovered videos, play local MP4s, open them in the
+  system video player, reveal files, and retry missing or failed downloads.
+- Creators: add usernames or profile links, pause/remove creators, and control
+  profile polling and Favorites. Saved files remain when a creator is removed.
+- Activity: live engine output, status, check now, pause/resume, and graceful stop.
+- Discord: per-creator and Favorites webhooks, upload size, and persisted history.
+  The existing opt-in and one-attempt upload behavior is unchanged.
+- Todo: a freeform scratchpad like Time Tracker's Notes screen. The current
+  `todo.md` is copied into `todo-notes.txt` once when desktop notes are first opened.
+  Notes autosave, flush before quitting, and keep the previous save on disk.
+  There is no import feature; subsequent edits only affect the app's notes.
+- Settings: reconnect/sign out, download folder, Windows startup, close-to-tray,
+  and visible-browser troubleshooting.
+- Advanced: validated YAML editing, provider selection/order, detailed logs,
+  sanitized diagnostic export, exact-video retry, and Favorites cache recovery.
+
+### Desktop data and startup
+
+Desktop data lives in `%LOCALAPPDATA%/ca.sekhrit.tiktok-archiver/`; development
+builds use its `development/` subfolder. Config, cookies, Chrome profile, archive
+state, logs, preferences, and notes are separate from the legacy executable's files.
+Existing PM2 settings and downloads are not automatically migrated or shared.
+Keep each running installation's download folder separate.
+
+Windows startup uses Tauri's autostart plugin with `--background`: after setup,
+the window stays hidden in the tray while the watcher starts. The option is
+enabled by default in the wizard and can be changed in Settings. No PM2 or
+custom scheduled-task/startup script is needed for installed desktop operation.
+`start.ps1` is only the development/build launcher.
+
+For a requested one-time legacy copy, the development utility
+`scripts/copy-legacy-data.mjs` copies the archive and state into a separate desktop
+data directory, verifies MP4 hashes, preserves exact TikTok IDs, rebases upload
+paths, and disables every creator, Favorites, profile polling, Discord uploads,
+and the persisted watcher flag. It never changes the source executable/config
+or controls PM2. Do not run it while the desktop destination is open.
+
+Close the window to keep archiving. The tray menu opens the app, checks now,
+pauses/resumes, or quits after the active check. Login and targeted recovery wait
+for the current check so two workers cannot use the same browser/state concurrently.
+Fatal engine exits are isolated from the GUI and recovery is bounded; errors remain
+visible in Activity. Login cancellation closes its input so Chrome can shut down normally.
+
+The core discovery, provider downloads, resolution metadata, retries, and Discord
+logic remain in the original modules. Commented desktop-only hooks select data
+paths, wake/stop between cycles, cancel interactive login on EOF, and route fatal
+notifications to the GUI. The original command-line entry point remains available.
+
+Public-release signing and automatic updates still need release infrastructure.
+Saved TikTok cookies and webhook settings currently retain the engine's local JSON/YAML
+storage format; don't share those files. Export diagnostics omits configuration,
+cookies, and browser profiles and removes configured webhook secrets from log text.
+
+## Original command-line archiver
 Minimal TikTok account watcher and downloader written in Rust (v2.0.0).
 It watches configured TikTok accounts, keeps a JSON state of seen videos, and downloads missing videos through an authenticated Chrome session while logging activity to level-specific log files under `state/`.
 

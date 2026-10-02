@@ -3,6 +3,11 @@ use std::process::Command;
 const MAX_ALERT_CHARS: usize = 3500;
 
 pub fn alert_critical_failure(message: &str) {
+    // The desktop already surfaces durable errors in Activity. Avoid a blocking
+    // legacy PowerShell message box inside its supervised worker process.
+    if std::env::var_os("TTA_DESKTOP_CONTROL").is_some() {
+        return;
+    }
     let body = truncate(message);
     #[cfg(windows)]
     windows_message_box(&body);

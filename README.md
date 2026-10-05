@@ -27,8 +27,37 @@ and after `npm run build` finishes successfully.
 This starts/connects the installed desktop with `--browser-dev`; the browser uses
 its real archive, settings, notes, and watcher controls. UI-only edits need no Rust
 rebuild. Backend edits still require building and replacing the desktop EXE.
-The optional backend bridge binds only to loopback, uses a per-process credential
+The optional development bridge binds only to loopback, uses a per-process credential
 kept out of the browser, and reuses native command validation and persistence.
+
+### Browser and Tailscale access
+
+The installed desktop serves the same interface at **http://localhost:1422**
+(also **http://127.0.0.1:1422**), including archive video playback, settings,
+notes, and runner controls. The UI is embedded in the EXE; no Node.js or Vite
+server is needed for installed browser access. Keep the desktop running, including
+in the tray; its Windows startup setting starts the browser interface too.
+Native folder pickers, Chrome login, and filesystem-opening actions run on the
+Windows host. Remote browsers enter host filesystem paths when prompted.
+
+To expose it within your connected tailnet using the same Serve approach as TMS:
+
+```powershell
+.\scripts\expose-tailscale.ps1
+# Equivalent: tailscale serve --bg --yes --https=8443 http://127.0.0.1:1422
+```
+
+Open **https://<your-machine-tailnet-name>:8443** on a device connected to
+Tailscale. The script prints the actual DNS address. Port 8443 is separate from
+TMS's HTTPS port 443 and preserves its existing path mappings. The proxy target
+uses explicit IPv4 loopback, so an IPv6 `localhost` resolution cannot break it.
+Local browser access keeps working independently of Tailscale.
+
+The listener binds only to IPv4 loopback. Remote access requires Tailscale Serve's
+authenticated user identity header, and browser requests must use the same origin.
+Access follows your tailnet permissions; people with access can manage this archive.
+No public Funnel endpoint is configured. Serve's background mapping survives
+restarts; disable only this listener with `tailscale serve --https=8443 off`.
 
 ### Desktop screens
 

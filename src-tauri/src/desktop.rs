@@ -1373,6 +1373,13 @@ pub fn run() {
             app.asset_protocol_scope().allow_directory(config(&root)?.download_dir, true)?;
             let show = !std::env::args().any(|s| s == "--background") || !prefs.setup_complete;
             app.manage(Desktop { root, prefs: Mutex::new(prefs), runtime: Mutex::new(runtime), write_lock: Mutex::new(()), library: Mutex::new(None), resolution_scan: Mutex::new(ResolutionScan { last_scan: None, cursor: 0 }) });
+            // Installed desktops serve their embedded UI on loopback. Tailscale
+            // Serve forwards remote HTTPS here without changing native startup.
+            if !cfg!(debug_assertions) {
+                if let Err(error) = crate::web::start(app.handle().clone()) {
+                    archiver_engine::db::logger::Log::error(format!("Browser interface unavailable: {error:#}"));
+                }
+            }
             if std::env::args().any(|arg| arg == "--browser-dev") {
                 crate::browser_dev::start(app.handle().clone(), &app.state::<Desktop>().root)?;
             }

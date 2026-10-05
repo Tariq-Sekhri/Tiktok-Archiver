@@ -4,7 +4,8 @@ import { getVersion as nativeVersion } from "@tauri-apps/api/app";
 import { open as nativeOpen, confirm as nativeConfirm } from "@tauri-apps/plugin-dialog";
 import { version } from "../package.json";
 
-export const isBrowserPreview = import.meta.env.DEV && import.meta.env.MODE === "browser";
+// The same production bundle runs in WebView2 and the installed HTTP interface.
+export const isBrowserPreview = !isTauri();
 export const isAppAvailable = () => isTauri() || isBrowserPreview;
 export async function invoke<T>(command: string, args: Record<string, unknown> = {}): Promise<T> {
   if (!isBrowserPreview) return nativeInvoke<T>(command, args);
@@ -15,7 +16,7 @@ export async function invoke<T>(command: string, args: Record<string, unknown> =
   // An empty or non-JSON body means the preview middleware isn't loaded, e.g. a
   // stale Vite server that didn't pick up a config change.
   const result = await response.json().catch(() => {
-    throw new Error(`Browser preview bridge unavailable (HTTP ${response.status}). Restart npm run dev:browser.`);
+    throw new Error(`Browser interface unavailable (HTTP ${response.status}). Make sure TikTok Archiver is running.`);
   });
   if (!response.ok) throw new Error(result.error || "Browser preview request failed");
   return result as T;

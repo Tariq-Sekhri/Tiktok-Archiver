@@ -5,7 +5,11 @@ export interface Config {
   poll_accounts: boolean;
   download_providers: string[];
   discord_max_upload_bytes: number;
-  discord_uploads: Record<string, { enabled: boolean; webhook_url: string }>;
+  discord_source_enabled?: Record<string, boolean>;
+  discord_uploads: Record<
+    string,
+    { enabled: boolean; webhook_url: string; nickname?: string }[]
+  >;
 }
 export interface Preferences {
   setup_complete: boolean;

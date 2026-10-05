@@ -68,7 +68,8 @@ fn record_poll_failure(error: &str) -> Option<String> {
     }
 
     Some(format!(
-        "Poll cycle errors occurred {count} times in a row (critical threshold: {critical_threshold}). Fix the issue, then dismiss this alert to resume.\n\nRecent errors:\n{error}\n\nSee state/error.log for full details.",
+        // The desktop's concise support log replaces the separate error file.
+        "Poll cycle errors occurred {count} times in a row (critical threshold: {critical_threshold}). Fix the issue, then dismiss this alert to resume.\n\nRecent errors:\n{error}\n\nSee state/archiver.log for details.",
     ))
 }
 

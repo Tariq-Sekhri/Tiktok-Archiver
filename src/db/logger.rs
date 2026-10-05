@@ -99,12 +99,14 @@ impl Log {
 }
 
 fn level_log_path(level: &LogLevel) -> Option<PathBuf> {
+    // Desktop support uses one concise chronological log, rather than making
+    // an AI read overlapping info/error files and routine browser diagnostics.
     match level {
-        LogLevel::Info => Some(state_dir().join("info.log")),
-        LogLevel::Error => Some(state_dir().join("error.log")),
-        LogLevel::CriticalFail => Some(state_dir().join("criticalfail.log")),
-        LogLevel::Dev => Some(state_dir().join("diagnostic.log")),
-        LogLevel::Console => None,
+        LogLevel::Info | LogLevel::Error | LogLevel::CriticalFail => {
+            Some(state_dir().join("archiver.log"))
+        }
+        LogLevel::Dev if dev_mode_enabled() => Some(state_dir().join("diagnostic.log")),
+        _ => None,
     }
 }
 
@@ -115,6 +117,14 @@ fn append_level_log(path: &PathBuf, line: &str, durable: bool) -> std::io::Resul
         .expect("log write mutex poisoned");
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
+    }
+    // Bound the current log for support; retain one previous chunk for context.
+    if fs::metadata(path).is_ok_and(|metadata| metadata.len() >= 64 * 1024) {
+        let previous = path.with_extension("previous.log");
+        if previous.exists() {
+            fs::remove_file(&previous)?;
+        }
+        fs::rename(path, previous)?;
     }
     let mut file = OpenOptions::new().create(true).append(true).open(path)?;
     writeln!(file, "{line}")?;
@@ -128,20 +138,124 @@ fn log_helper(log: Log, durable: bool) {
     let ts_display = log.timestamp.format("%Y-%m-%d %I:%M:%S%.f %p");
     let formatted = format!("[{}]({}): {}", log.level, ts_display, log.message);
 
+    // Detached desktop maintenance can lose its inherited console pipe. Treat
+    // console output as best effort so it cannot prevent the support log write.
     match log.level {
         LogLevel::Info | LogLevel::Console => {
-            println!("{formatted}");
+            let _ = writeln!(std::io::stdout(), "{formatted}");
             let _ = std::io::stdout().flush();
         }
-        LogLevel::Dev if dev_mode_enabled() => eprintln!("{formatted}"),
+        LogLevel::Dev if dev_mode_enabled() => {
+            let _ = writeln!(std::io::stderr(), "{formatted}");
+        }
         LogLevel::Dev => {}
-        _ => eprintln!("{formatted}"),
+        _ => {
+            let _ = writeln!(std::io::stderr(), "{formatted}");
+        }
     }
 
-    if let Some(path) = level_log_path(&log.level) {
-        let file_line = format!("[{}]: {}", ts_display, log.message);
+    if let Some(path) =
+        level_log_path(&log.level).filter(|_| keep_for_support(&log.level, &log.message))
+    {
+        let code = match log.level {
+            LogLevel::CriticalFail => "CRITICAL",
+            LogLevel::Error => "ERROR",
+            LogLevel::Dev => "DEBUG",
+            _ => "INFO",
+        };
+        let file_line = format!(
+            "{} {code} {}",
+            log.timestamp.format("%Y-%m-%d %H:%M:%S"),
+            compact_message(&log.message)
+        );
         if let Err(e) = append_level_log(&path, &file_line, durable) {
-            eprintln!("[LoggingFailure] path={} error={e}", path.display());
+            let _ = writeln!(
+                std::io::stderr(),
+                "[LoggingFailure] path={} error={e}",
+                path.display()
+            );
         }
+    }
+}
+
+fn keep_for_support(level: &LogLevel, message: &str) -> bool {
+    if *level != LogLevel::Info {
+        return true;
+    }
+    // Keep poll results, discoveries, downloads, retries, and recovery. Routine
+    // setup details still reach the supervisor so its status tracking works.
+    if message.starts_with("Video ")
+        && (message.contains("already on disk") || message.contains("linked from existing file"))
+    {
+        return false;
+    }
+    ![
+        "browser launched:",
+        "browser shutdown:",
+        "browser session starting:",
+        "browser session ready:",
+        "exit IP:",
+        "poll cycle starting",
+        "poll work starting:",
+        "poll work finished:",
+        "[fav] signed-in profile:",
+        "[ttsave-download]",
+    ]
+    .iter()
+    .any(|prefix| message.starts_with(prefix))
+}
+
+fn compact_message(message: &str) -> String {
+    let single_line = message.split_whitespace().collect::<Vec<_>>().join(" ");
+    if single_line.chars().count() <= 800 {
+        single_line
+    } else {
+        format!("{}…", single_line.chars().take(800).collect::<String>())
+    }
+}
+
+#[cfg(test)]
+mod support_log_tests {
+    use super::*;
+
+    #[test]
+    fn routine_details_are_skipped_but_failures_and_results_are_kept() {
+        assert!(!keep_for_support(
+            &LogLevel::Info,
+            "browser session ready: reason=poll"
+        ));
+        assert!(!keep_for_support(
+            &LogLevel::Info,
+            "poll work finished: accounts=3 errors=0"
+        ));
+        assert!(keep_for_support(
+            &LogLevel::Info,
+            "poll cycle succeeded: elapsed_ms=1000"
+        ));
+        assert!(keep_for_support(&LogLevel::Info, "@alice: 2 new video(s)"));
+        assert!(keep_for_support(
+            &LogLevel::Info,
+            "Video 123 downloaded through ttsave (2000 bytes)"
+        ));
+        assert!(!keep_for_support(
+            &LogLevel::Info,
+            "Video 123 already on disk"
+        ));
+        assert!(keep_for_support(
+            &LogLevel::Error,
+            "browser session ready: failure"
+        ));
+        assert!(keep_for_support(&LogLevel::CriticalFail, "action required"));
+    }
+
+    #[test]
+    fn messages_are_single_line_and_bounded_with_unicode_preserved() {
+        assert_eq!(
+            compact_message("failed:\n  video 123\t unavailable"),
+            "failed: video 123 unavailable"
+        );
+        let long = compact_message(&"é".repeat(900));
+        assert_eq!(long.chars().count(), 801);
+        assert!(long.ends_with('…'));
     }
 }

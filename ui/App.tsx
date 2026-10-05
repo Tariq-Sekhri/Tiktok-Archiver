@@ -5,10 +5,7 @@ import {
   useState,
   type ReactNode,
 } from "react";
-import { invoke, convertFileSrc, isTauri } from "@tauri-apps/api/core";
-import { listen } from "@tauri-apps/api/event";
-import { getVersion } from "@tauri-apps/api/app";
-import { open, save, confirm } from "@tauri-apps/plugin-dialog";
+import { invoke, convertFileSrc, isAppAvailable, listen, getVersion, open, confirm } from "./runtime";
 import {
   Archive,
   ArrowDownToLine,
@@ -17,7 +14,6 @@ import {
   Check,
   ChevronRight,
   CircleHelp,
-  Clock3,
   Download,
   ExternalLink,
   FileText,
@@ -46,17 +42,10 @@ import Updates from "./Updates";
 import icon from "../assets/tta-tray-icon.svg";
 
 type Page =
-  | "Library"
-  | "Creators"
-  | "Activity"
-  | "Discord"
-  | "Todo"
-  | "Settings"
-  | "Advanced";
+  "Library" | "Creators" | "Discord" | "Todo" | "Settings" | "Advanced";
 const nav = [
   { name: "Library", icon: LayoutGrid },
   { name: "Creators", icon: Users },
-  { name: "Activity", icon: Clock3 },
   { name: "Discord", icon: MessageCircle },
   { name: "Todo", icon: FileText },
   { name: "Settings", icon: Settings2 },
@@ -94,19 +83,21 @@ function Toggle({
   label,
   description,
   disabled = false,
+  switchOnly = false,
 }: {
   checked: boolean;
   onChange: (v: boolean) => void;
   label: string;
   description?: string;
   disabled?: boolean;
+  switchOnly?: boolean;
 }) {
   return (
     <label className="toggle-row">
-      <span>
+      {!switchOnly && <span>
         <strong>{label}</strong>
         {description && <small>{description}</small>}
-      </span>
+      </span>}
       <input
         type="checkbox"
         role="switch"
@@ -165,6 +156,17 @@ function AppVersion() {
   }, []);
   return <>{version}</>;
 }
+function ArchiveSummary({ data }: { data: Snapshot }) {
+  const stats = [
+    ["Saved videos", data.videos.filter((video) => video.status === "downloaded").length.toLocaleString()],
+    ["Tracked creators", `${data.config.accounts.filter((account) => !account.endsWith(":false")).length}${data.config.download_fav ? " + Favorites" : ""}`],
+    ["Archive size", bytes(data.total_bytes)],
+    ["Last successful check", date(data.last_success)],
+  ];
+  return <dl className="archive-summary" aria-label="About your archive">
+    {stats.map(([label, value]) => <div key={label}><dt>{label}</dt><dd>{value}</dd></div>)}
+  </dl>;
+}
 export default function App() {
   const [data, setData] = useState<Snapshot>();
   const [page, setPage] = useState<Page>("Library");
@@ -186,7 +188,7 @@ export default function App() {
     }
   }, []);
   useEffect(() => {
-    if (!isTauri()) return;
+    if (!isAppAvailable()) return;
     void refresh();
     const timer = setInterval(() => void refresh(), 3000);
     const listeners = [
@@ -246,7 +248,7 @@ export default function App() {
       return () => clearTimeout(timer);
     }
   }, [notice]);
-  if (!isTauri())
+  if (!isAppAvailable())
     return (
       <div className="standalone">
         <img src={icon} />
@@ -329,13 +331,13 @@ export default function App() {
                 <small>Stored on this computer</small>
               </div>
             </div>
-            <button
+            {!data.preferences.setup_complete && <button
               className="text-button help-link"
               onClick={() => setShowSetup(true)}
             >
               <CircleHelp size={16} />
               Setup guide <ChevronRight size={15} />
-            </button>
+            </button>}
             <small className="version">
               Desktop <AppVersion />
             </small>
@@ -343,12 +345,38 @@ export default function App() {
         </aside>
         <main>
           <header className="topbar">
-            <span>
-              <span className="breadcrumb">Workspace</span>
-              <ChevronRight size={14} />
-              {page}
-            </span>
+            <div className="header-status" role="status">
+              <strong>{data.phase}</strong>
+              <small>Last successful check: {date(data.last_success)}</small>
+              {data.pending_mode && (
+                <small>Next operation: {data.pending_mode}</small>
+              )}
+            </div>
             <div className="top-actions">
+              <div className="archiver-controls" aria-label="Archiver controls">
+                <button
+                  className="primary"
+                  disabled={busy || !data.connected || data.stopping}
+                  onClick={() => void action("check")}
+                >
+                  <RefreshCw size={16} /> Check now
+                </button>
+                <button
+                  disabled={busy || !data.connected}
+                  onClick={() => void action(data.paused ? "resume" : "pause")}
+                >
+                  {data.paused ? <Play size={16} /> : <Pause size={16} />}
+                  {data.paused ? "Resume" : "Pause"}
+                </button>
+                <button
+                  disabled={busy || data.stopping}
+                  onClick={() =>
+                    void action(data.worker_running ? "stop" : "start")
+                  }
+                >
+                  {data.worker_running ? "Stop archiver" : "Start archiver"}
+                </button>
+              </div>
               <span className="pill">
                 <span
                   className={`status-dot ${data.worker_running && !data.paused ? "green" : ""}`}
@@ -366,7 +394,7 @@ export default function App() {
               </button>
             </div>
           </header>
-          <div className="content">
+          <div className={`content${page === "Library" ? " library-content" : ""}`}>
             {(error || connectionError) && (
               <div className="alert error" role="alert">
                 <span>{error || connectionError}</span>
@@ -392,9 +420,6 @@ export default function App() {
                 <span>
                   <strong>The archiver needs a look.</strong> {data.last_error}
                 </span>
-                <button onClick={() => setPage("Activity")}>
-                  View activity
-                </button>
               </div>
             )}
             {data.stopping && (
@@ -407,63 +432,14 @@ export default function App() {
             <Updates settings={page === "Settings"} flushRef={flushNotes} />
             {page === "Library" && (
               <>
-                <div className="page-heading">
+                <div className="page-heading library-heading">
                   <div>
-                    <div className="eyebrow">
-                      SAVED FOR LATER. KEPT FOR GOOD.
-                    </div>
                     <h1>Your library</h1>
                     <p>
                       The videos you care about, right here on your computer.
                     </p>
                   </div>
-                  <button
-                    className="primary"
-                    disabled={busy || !connected || data.stopping}
-                    onClick={() => void action("check")}
-                  >
-                    <RefreshCw size={17} />
-                    Check now
-                  </button>
-                </div>
-                <div className="stats">
-                  <div>
-                    <span>Saved videos</span>
-                    <strong>
-                      {data.videos
-                        .filter((v) => v.status === "downloaded")
-                        .length.toLocaleString()}
-                    </strong>
-                    <small>Ready to watch offline</small>
-                  </div>
-                  <div>
-                    <span>Tracked creators</span>
-                    <strong>
-                      {
-                        data.config.accounts.filter(
-                          (a) => !a.endsWith(":false"),
-                        ).length
-                      }
-                    </strong>
-                    <small>
-                      Plus{" "}
-                      {data.config.download_fav
-                        ? "your Favorites"
-                        : "Favorites when enabled"}
-                    </small>
-                  </div>
-                  <div>
-                    <span>Archive size</span>
-                    <strong>{bytes(data.total_bytes)}</strong>
-                    <small>Files in your download folder</small>
-                  </div>
-                  <div>
-                    <span>Last successful check</span>
-                    <strong className="stat-date">
-                      {date(data.last_success)}
-                    </strong>
-                    <small>{data.phase}</small>
-                  </div>
+                  <ArchiveSummary data={data} />
                 </div>
                 <Library
                   data={data}
@@ -479,14 +455,6 @@ export default function App() {
             )}
             {page === "Creators" && (
               <Creators data={data} busy={busy} saveConfig={saveConfig} />
-            )}
-            {page === "Activity" && (
-              <ActivityPage
-                data={data}
-                busy={busy}
-                action={action}
-                openLocation={openLocation}
-              />
             )}
             {page === "Discord" && (
               <Discord data={data} busy={busy} saveConfig={saveConfig} />
@@ -584,11 +552,14 @@ export default function App() {
               autoPlay
               onError={() =>
                 setError(
-                  "This video could not play in the built-in player. Use Open in player to open it with your installed video app.",
+                  "This video could not play in the built-in player. Use Open in player to watch it in TMS.",
                 )
               }
             />
-            <button onClick={() => void openLocation("video", player)}>
+            <button
+              title="Watch this video in TMS"
+              onClick={() => void openLocation("video", player)}
+            >
               <ExternalLink size={16} />
               Open in player
             </button>
@@ -859,54 +830,66 @@ function Creators({
           </button>
         </form>
         {data.config.accounts.length ? (
-          data.config.accounts.map((entry, index) => {
-            const name = entry.replace(/:false$/, "");
-            const enabled = !entry.endsWith(":false");
-            const count = data.videos.filter(
-              (v) => v.creator === name && v.status === "downloaded",
-            ).length;
-            return (
-              <div className="creator-row" key={`${entry}:${index}`}>
-                <div className="avatar">{name.slice(0, 1).toUpperCase()}</div>
-                <div className="creator-name">
-                  <strong>@{name}</strong>
-                  <small>{count} saved videos</small>
+          data.config.accounts
+            .map((entry, index) => ({ entry, index }))
+            .sort(
+              (a, b) =>
+                Number(a.entry.endsWith(":false")) -
+                  Number(b.entry.endsWith(":false")) ||
+                a.entry
+                  .replace(/:false$/, "")
+                  .localeCompare(b.entry.replace(/:false$/, ""), undefined, {
+                    sensitivity: "base",
+                  }),
+            )
+            .map(({ entry, index }) => {
+              const name = entry.replace(/:false$/, "");
+              const enabled = !entry.endsWith(":false");
+              const count = data.videos.filter(
+                (v) => v.creator === name && v.status === "downloaded",
+              ).length;
+              return (
+                <div className="creator-row" key={`${entry}:${index}`}>
+                  <div className="avatar">{name.slice(0, 1).toUpperCase()}</div>
+                  <div className="creator-name">
+                    <strong>@{name}</strong>
+                    <small>{count} saved videos</small>
+                  </div>
+                  <span className={`badge ${enabled ? "downloaded" : ""}`}>
+                    {enabled ? "Tracking" : "Paused"}
+                  </span>
+                  <button
+                    disabled={busy}
+                    onClick={() =>
+                      void saveConfig({
+                        ...data.config,
+                        accounts: data.config.accounts.map((a, i) =>
+                          i === index ? `${name}${enabled ? ":false" : ""}` : a,
+                        ),
+                      })
+                    }
+                  >
+                    {enabled ? <Pause size={15} /> : <Play size={15} />}{" "}
+                    {enabled ? "Pause" : "Track"}
+                  </button>
+                  <button
+                    className="icon-button"
+                    aria-label={`Remove ${name}`}
+                    disabled={busy}
+                    onClick={() =>
+                      void saveConfig({
+                        ...data.config,
+                        accounts: data.config.accounts.filter(
+                          (_, i) => i !== index,
+                        ),
+                      })
+                    }
+                  >
+                    <Trash2 size={16} />
+                  </button>
                 </div>
-                <span className={`badge ${enabled ? "downloaded" : ""}`}>
-                  {enabled ? "Tracking" : "Paused"}
-                </span>
-                <button
-                  disabled={busy}
-                  onClick={() =>
-                    void saveConfig({
-                      ...data.config,
-                      accounts: data.config.accounts.map((a, i) =>
-                        i === index ? `${name}${enabled ? ":false" : ""}` : a,
-                      ),
-                    })
-                  }
-                >
-                  {enabled ? <Pause size={15} /> : <Play size={15} />}{" "}
-                  {enabled ? "Pause" : "Track"}
-                </button>
-                <button
-                  className="icon-button"
-                  aria-label={`Remove ${name}`}
-                  disabled={busy}
-                  onClick={() =>
-                    void saveConfig({
-                      ...data.config,
-                      accounts: data.config.accounts.filter(
-                        (_, i) => i !== index,
-                      ),
-                    })
-                  }
-                >
-                  <Trash2 size={16} />
-                </button>
-              </div>
-            );
-          })
+              );
+            })
         ) : (
           <Empty
             title="Who do you want to keep?"
@@ -942,112 +925,31 @@ function Creators({
     </>
   );
 }
-function ActivityPage({
-  data,
-  busy,
-  action,
-  openLocation,
-}: Shared & { action: Action; openLocation: OpenLocation }) {
-  const [level, setLevel] = useState("all");
-  return (
-    <>
-      <div className="page-heading">
-        <div>
-          <div className="eyebrow">BEHIND THE SCENES</div>
-          <h1>Activity</h1>
-          <p>Know what is happening and what needs your attention.</p>
-        </div>
-        <button disabled={busy} onClick={() => void openLocation("logs")}>
-          <FolderOpen size={16} />
-          Open logs
-        </button>
-      </div>
-      <Section title="Archiver status">
-        <div className="status-banner">
-          <div className="status-orb">
-            <RefreshCw size={24} />
-          </div>
-          <div>
-            <h3>{data.phase}</h3>
-            <p>Last successful check: {date(data.last_success)}</p>
-            {data.pending_mode && (
-              <small>Next operation: {data.pending_mode}</small>
-            )}
-          </div>
-        </div>
-        <div className="button-row">
-          <button
-            className="primary"
-            disabled={busy || !data.connected || data.stopping}
-            onClick={() => void action("check")}
-          >
-            <RefreshCw size={16} />
-            Check now
-          </button>
-          <button
-            disabled={busy || !data.connected}
-            onClick={() => void action(data.paused ? "resume" : "pause")}
-          >
-            {data.paused ? <Play size={16} /> : <Pause size={16} />}{" "}
-            {data.paused ? "Resume" : "Pause"}
-          </button>
-          <button
-            disabled={busy || data.stopping}
-            onClick={() => void action(data.worker_running ? "stop" : "start")}
-          >
-            {data.worker_running ? "Stop archiver" : "Start archiver"}
-          </button>
-        </div>
-        <p className="hint">
-          Pause and stop let an active check finish. Scheduled checks wait about
-          5 minutes between cycles.
-        </p>
-      </Section>
-      <Section
-        title="Recent activity"
-        description="Live output from this desktop session. Older details are available in Advanced → Logs."
-      >
-        <div className="tabs small-tabs">
-          {["all", "warning", "error"].map((l) => (
-            <button
-              key={l}
-              className={level === l ? "selected" : ""}
-              onClick={() => setLevel(l)}
-            >
-              {l === "all"
-                ? "Everything"
-                : l === "warning"
-                  ? "Warnings"
-                  : "Errors"}
-            </button>
-          ))}
-        </div>
-        <div className="activity-list">
-          {data.activity
-            .filter((a) => level === "all" || a.level === level)
-            .map((item, i) => (
-              <div className="activity-row" key={`${item.time}:${i}`}>
-                <span className={`activity-dot ${item.level}`} />
-                <time>{date(item.time)}</time>
-                <p>{item.message}</p>
-              </div>
-            ))}
-          {!data.activity.length && (
-            <p className="hint">
-              Your activity will appear here when the archiver starts.
-            </p>
-          )}
-        </div>
-      </Section>
-    </>
-  );
-}
 function Discord({
   data,
   busy,
   saveConfig,
 }: Shared & { saveConfig: (c: Config) => Promise<void> }) {
-  const [draft, setDraft] = useState(data.config.discord_uploads);
+  const [draft, setDraft] = useState(() =>
+    Object.entries(data.config.discord_uploads).flatMap(
+      ([source, destinations]) =>
+        destinations
+          .filter((destination) => destination.webhook_url.trim())
+          .map((destination) => ({
+            ...destination,
+            source,
+            key: crypto.randomUUID(),
+          })),
+    ),
+  );
+  const [adding, setAdding] = useState(false);
+  const [newWebhook, setNewWebhook] = useState("");
+  const [newSource, setNewSource] = useState("");
+  const [newNickname, setNewNickname] = useState("");
+  const [sourceEnabled, setSourceEnabled] = useState<Record<string, boolean>>(
+    () => ({ ...data.config.discord_source_enabled }),
+  );
+  const [collapsedSources, setCollapsedSources] = useState<Record<string, boolean>>({});
   const [limit, setLimit] = useState(
     data.config.discord_max_upload_bytes / 1e6,
   );
@@ -1055,7 +957,7 @@ function Discord({
     ...new Set([
       ...data.config.accounts.map((a) => a.replace(/:false$/, "")),
       "favorite",
-      ...Object.keys(draft),
+      ...draft.map((destination) => destination.source),
     ]),
   ];
   const jobs = Object.values(data.uploads) as {
@@ -1074,50 +976,264 @@ function Discord({
           <p>Send new downloads to channels you choose.</p>
         </div>
       </div>
-      <div className="callout">
-        <MessageCircle size={21} />
-        <div>
-          <strong>Your local archive always comes first.</strong>
-          <p>
-            Uploads are off until enabled. Only the video is sent. Existing
-            videos are not automatically uploaded, and failed uploads are not
-            retried.
-          </p>
-        </div>
-      </div>
       <Section
         title="Upload destinations"
-        description="Create an incoming webhook in your Discord channel, then paste its URL here."
+        description="Manage webhooks by creator. The creator switch pauses all their uploads and remembers each webhook's setting."
       >
-        {sources.map((source) => {
-          const row = draft[source] ?? { enabled: false, webhook_url: "" };
-          return (
-            <div className="discord-row" key={source}>
-              <Toggle
-                label={source === "favorite" ? "My Favorites" : `@${source}`}
-                checked={row.enabled}
-                onChange={(enabled) =>
-                  setDraft({ ...draft, [source]: { ...row, enabled } })
-                }
+        <button disabled={busy || adding} onClick={() => setAdding(true)}>
+          <Plus size={16} /> Add destination
+        </button>
+        {adding && (
+          <form
+            className="discord-add"
+            onSubmit={(event) => {
+              event.preventDefault();
+              const webhook_url = newWebhook.trim();
+              if (!webhook_url || !newSource) return;
+              if (
+                !draft.some(
+                  (row) =>
+                    row.source === newSource && row.webhook_url === webhook_url,
+                )
+              ) {
+                setDraft([
+                  ...draft,
+                  {
+                    key: crypto.randomUUID(),
+                    source: newSource,
+                    webhook_url,
+                    nickname: newNickname.trim(),
+                    enabled: false,
+                  },
+                ]);
+              }
+              setNewWebhook("");
+              setNewSource("");
+              setNewNickname("");
+              setAdding(false);
+            }}
+          >
+            <label className="field">
+              <span>Nickname</span>
+              <input
+                value={newNickname}
+                placeholder="e.g. Archive channel"
+                onChange={(event) => setNewNickname(event.target.value)}
               />
-              <label className="field">
-                <span>Webhook URL</span>
-                <input
-                  type="password"
-                  autoComplete="off"
-                  placeholder="https://discord.com/api/webhooks/…"
-                  value={row.webhook_url}
-                  onChange={(e) =>
-                    setDraft({
-                      ...draft,
-                      [source]: { ...row, webhook_url: e.target.value },
-                    })
-                  }
-                />
-              </label>
+            </label>
+            <label className="field">
+              <span>Webhook URL</span>
+              <input
+                type="url"
+                autoComplete="off"
+                autoFocus
+                required
+                value={newWebhook}
+                onChange={(event) => setNewWebhook(event.target.value)}
+              />
+            </label>
+            <label className="field">
+              <span>Source</span>
+              <select
+                required
+                value={newSource}
+                onChange={(event) => setNewSource(event.target.value)}
+              >
+                <option value="" disabled>
+                  Choose a creator or Favorites
+                </option>
+                {sources.map((source) => (
+                  <option key={source} value={source}>
+                    {source === "favorite" ? "My Favorites" : `@${source}`}
+                  </option>
+                ))}
+              </select>
+            </label>
+            <div className="discord-actions">
+              <button
+                className="primary"
+                type="submit"
+                disabled={busy || !newWebhook.trim() || !newSource}
+              >
+                <Plus size={16} /> Add
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setAdding(false);
+                  setNewWebhook("");
+                  setNewSource("");
+                  setNewNickname("");
+                }}
+              >
+                Cancel
+              </button>
             </div>
-          );
-        })}
+          </form>
+        )}
+        {!draft.length && !adding && (
+          <p className="hint">
+            No destinations yet. Add one to send a creator’s videos or Favorites
+            to Discord.
+          </p>
+        )}
+        {sources
+          .filter((source) => draft.some((row) => row.source === source))
+          .map((source) => {
+            const destinations = draft.filter((row) => row.source === source);
+            const enabled = sourceEnabled[source] ?? true;
+            const collapsed = collapsedSources[source] ?? true;
+            const sourceLabel =
+              source === "favorite" ? "My Favorites" : `@${source}`;
+            return (
+              <div className="discord-group" key={source}>
+                <div className="discord-group-heading">
+                  <button
+                    type="button"
+                    className="discord-group-collapse"
+                    aria-label={`${collapsed ? "Expand" : "Collapse"} ${sourceLabel} webhooks`}
+                    aria-expanded={!collapsed}
+                    aria-controls={`discord-destinations-${source}`}
+                    title={collapsed ? "Expand webhooks" : "Collapse webhooks"}
+                    onClick={() => setCollapsedSources((current) => ({
+                      ...current,
+                      [source]: !collapsed,
+                    }))}
+                  >
+                    <ChevronRight size={18} />
+                    <span className="discord-group-label">
+                      <strong>{sourceLabel}</strong>
+                      <small>{`${destinations.filter((row) => row.enabled).length} of ${destinations.length} webhooks enabled${enabled ? "" : " · Uploads paused"}`}</small>
+                    </span>
+                  </button>
+                  <Toggle
+                    label={sourceLabel}
+                    switchOnly
+                    checked={enabled}
+                    disabled={busy}
+                    onChange={(value) =>
+                      setSourceEnabled({ ...sourceEnabled, [source]: value })
+                    }
+                  />
+                  <button
+                    disabled={busy || adding}
+                    onClick={() => {
+                      setNewSource(source);
+                      setAdding(true);
+                    }}
+                  >
+                    <Plus size={16} /> Add webhook
+                  </button>
+                </div>
+                <div
+                  className="discord-destinations"
+                  id={`discord-destinations-${source}`}
+                  hidden={collapsed}
+                >
+                  {destinations.map((row, index) => {
+                    return (
+                      <div className="discord-row" key={row.key}>
+                        <Toggle
+                          label={row.nickname?.trim() || `Webhook ${index + 1}`}
+                          description={
+                            enabled ? undefined : "Paused by creator switch"
+                          }
+                          checked={row.enabled}
+                          disabled={busy}
+                          onChange={(enabled) =>
+                            setDraft(
+                              draft.map((item) =>
+                                item.key === row.key
+                                  ? { ...item, enabled }
+                                  : item,
+                              ),
+                            )
+                          }
+                        />
+                        <details className="discord-edit">
+                          <summary>Edit webhook</summary>
+                          <label className="field">
+                            <span>Nickname</span>
+                            <input
+                              value={row.nickname ?? ""}
+                              placeholder={`Webhook ${index + 1}`}
+                              onChange={(event) =>
+                                setDraft(
+                                  draft.map((item) =>
+                                    item.key === row.key
+                                      ? {
+                                          ...item,
+                                          nickname: event.target.value,
+                                        }
+                                      : item,
+                                  ),
+                                )
+                              }
+                            />
+                          </label>
+                          <label className="field">
+                            <span>Webhook URL</span>
+                            <input
+                              type="text"
+                              autoComplete="off"
+                              value={row.webhook_url}
+                              onChange={(e) =>
+                                setDraft(
+                                  draft.map((item) =>
+                                    item.key === row.key
+                                      ? { ...item, webhook_url: e.target.value }
+                                      : item,
+                                  ),
+                                )
+                              }
+                            />
+                          </label>
+                          <div className="discord-actions">
+                            <label className="field">
+                              <span>Source</span>
+                              <select
+                                value={row.source}
+                                onChange={(event) =>
+                                  setDraft(
+                                    draft.map((item) =>
+                                      item.key === row.key
+                                        ? {
+                                            ...item,
+                                            source: event.target.value,
+                                          }
+                                        : item,
+                                    ),
+                                  )
+                                }
+                              >
+                                {sources.map((source) => (
+                                  <option key={source} value={source}>
+                                    {source === "favorite"
+                                      ? "My Favorites"
+                                      : `@${source}`}
+                                  </option>
+                                ))}
+                              </select>
+                            </label>
+                            <button
+                              aria-label="Remove destination"
+                              onClick={() =>
+                                setDraft(
+                                  draft.filter((item) => item.key !== row.key),
+                                )
+                              }
+                            >
+                              <Trash2 size={16} /> Remove
+                            </button>
+                          </div>
+                        </details>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            );
+          })}
         <label className="field compact">
           <span>Maximum upload size (MB)</span>
           <input
@@ -1137,7 +1253,18 @@ function Discord({
           onClick={() =>
             void saveConfig({
               ...data.config,
-              discord_uploads: draft,
+              discord_uploads: draft.reduce<Config["discord_uploads"]>(
+                (uploads, { source, enabled, webhook_url, nickname }) => {
+                  (uploads[source] ??= []).push({
+                    enabled,
+                    webhook_url: webhook_url.trim(),
+                    nickname: nickname?.trim() ?? "",
+                  });
+                  return uploads;
+                },
+                {},
+              ),
+              discord_source_enabled: sourceEnabled,
               discord_max_upload_bytes: Math.round(limit * 1e6),
             })
           }
@@ -1307,8 +1434,8 @@ function SettingsPage({
           </p>
         )}
         <p className="hint">
-          To sign out, stop the archiver in Activity and wait for its check to
-          finish.
+          To sign out, stop the archiver using the header and wait for its check
+          to finish.
         </p>
       </Section>
       <Section
@@ -1371,7 +1498,7 @@ function SettingsPage({
           Save desktop preferences
         </button>
       </Section>
-      <Section title="About your archive">
+      <Section title="About TikTok Archiver">
         <p>
           TikTok Archiver <AppVersion /> · Windows desktop
         </p>
@@ -1400,37 +1527,19 @@ function Advanced({
   openLocation,
 }: Shared & { task: Task; action: Action; openLocation: OpenLocation }) {
   const [tab, setTab] = useState("configuration");
-  const [yaml, setYaml] = useState("");
-  const [logs, setLogs] = useState("");
-  const [level, setLevel] = useState("errors");
   const [ids, setIds] = useState("");
-  useEffect(() => {
-    void invoke<string>("get_config_yaml").then(setYaml);
-  }, []);
-  const loadLogs = (l: string) =>
-    task(async () => setLogs(await invoke<string>("read_logs", { level: l })));
-  const exportReport = () =>
-    task(async () => {
-      const path = await save({
-        title: "Export troubleshooting report",
-        defaultPath: "tiktok-archiver-diagnostics.txt",
-        filters: [{ name: "Text report", extensions: ["txt"] }],
-      });
-      if (path) await invoke("export_diagnostics", { path });
-    }, "Diagnostics exported without saved cookies or configuration files.");
   return (
     <>
       <div className="page-heading">
         <div>
           <div className="eyebrow">MORE CONTROL WHEN YOU NEED IT</div>
           <h1>Advanced</h1>
-          <p>Direct configuration, detailed logs, and targeted recovery.</p>
+          <p>Download providers and targeted recovery.</p>
         </div>
       </div>
       <div className="tabs advanced-tabs">
         {[
           ["configuration", "Configuration"],
-          ["logs", "Logs"],
           ["tools", "Recovery tools"],
         ].map(([key, label]) => (
           <button
@@ -1438,7 +1547,6 @@ function Advanced({
             className={tab === key ? "selected" : ""}
             onClick={() => {
               setTab(key);
-              if (key === "logs") void loadLogs(level);
             }}
           >
             {label}
@@ -1478,80 +1586,7 @@ function Advanced({
               ))}
             </div>
           </Section>
-          <Section
-            title="Raw configuration"
-            description="The same config.yaml format used by the original archiver. Webhook URLs are visible here; keep this private."
-          >
-            <textarea
-              className="code-editor"
-              aria-label="Raw YAML configuration"
-              spellCheck={false}
-              value={yaml}
-              onChange={(e) => setYaml(e.target.value)}
-            />
-            <div className="button-row">
-              <button
-                className="primary"
-                disabled={busy}
-                onClick={() =>
-                  void task(
-                    () => invoke("save_config_yaml", { yaml }),
-                    "Configuration saved.",
-                  )
-                }
-              >
-                Validate & save
-              </button>
-              <button
-                disabled={busy}
-                onClick={() =>
-                  void task(async () =>
-                    setYaml(await invoke<string>("get_config_yaml")),
-                  )
-                }
-              >
-                Reload saved
-              </button>
-              <button onClick={() => void openLocation("config")}>
-                Open file
-              </button>
-            </div>
-          </Section>
         </>
-      )}
-      {tab === "logs" && (
-        <Section title="Detailed logs">
-          <div className="button-row">
-            <select
-              aria-label="Log type"
-              value={level}
-              onChange={(e) => {
-                setLevel(e.target.value);
-                void loadLogs(e.target.value);
-              }}
-            >
-              <option value="errors">Recoverable errors</option>
-              <option value="critical">Critical errors</option>
-              <option value="info">Routine activity</option>
-              <option value="diagnostic">Diagnostics</option>
-            </select>
-            <button disabled={busy} onClick={() => void loadLogs(level)}>
-              <RefreshCw size={15} />
-              Refresh
-            </button>
-            <button disabled={busy} onClick={() => void exportReport()}>
-              <ArrowDownToLine size={16} />
-              Export diagnostics
-            </button>
-          </div>
-          <pre className="log-view">
-            {logs || "No entries in this log yet."}
-          </pre>
-          <p className="hint">
-            Showing the most recent 200 KB. Detailed logs may include creator
-            names and local paths.
-          </p>
-        </Section>
       )}
       {tab === "tools" && (
         <>

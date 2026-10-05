@@ -278,6 +278,18 @@ async fn main_loop(usernames: Vec<String>, config: Config) -> Result<(), Vec<Str
         );
     }
 
+    // Desktop quality upgrades finish after normal archive writes, avoiding
+    // competing snapshots or Discord enqueue. Blocking HTTP must run outside
+    // Tokio's async thread; await it before another poll can mutate the snapshot.
+    if std::env::var_os("TTA_DESKTOP_CONTROL").is_some() {
+        if let Err(error) =
+            tokio::task::spawn_blocking(move || crate::quality::check_due(&mut seen))
+                .await
+                .unwrap_or_else(|error| Err(error.into()))
+        {
+            Log::error(format!("quality checks: {error:#}"));
+        }
+    }
     Log::console("Done".to_string());
     Log::info(format!(
         "poll work finished: accounts={user_count} elapsed_ms={} errors={}",

@@ -7,7 +7,7 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::{
     collections::{HashMap, HashSet},
     fs,
-    io::Read,
+    io::{Read, Seek, SeekFrom},
     path::{Path, PathBuf},
 };
 
@@ -174,15 +174,31 @@ impl Video {
 }
 
 /// Extract dimensions from ISO-BMFF AVC/HEVC visual sample entries without a
-/// separate ffprobe dependency. Only the first 2 MiB is read because MP4
-/// metadata is normally at the front and state updates must stay lightweight.
+/// separate ffprobe dependency. Desktop upgrade providers can place metadata at
+/// the end of an MP4, so inspect a bounded 2 MiB at either end instead of loading
+/// the entire video. Existing front-metadata files retain the fast path.
 pub fn mp4_dimensions(path: &Path) -> Result<Option<(u16, u16)>> {
     const MAX_METADATA_BYTES: u64 = 2 * 1024 * 1024;
-    let file = fs::File::open(path).context("open MP4 video dimensions")?;
+    let mut file = fs::File::open(path).context("open MP4 video dimensions")?;
+    let length = file.metadata()?.len();
     let mut bytes = Vec::new();
-    file.take(MAX_METADATA_BYTES)
+    (&mut file)
+        .take(MAX_METADATA_BYTES)
         .read_to_end(&mut bytes)
         .context("read MP4 video dimensions")?;
+    if let Some(dimensions) = dimensions_in_metadata(&bytes) {
+        return Ok(Some(dimensions));
+    }
+    if length > MAX_METADATA_BYTES {
+        bytes.clear();
+        file.seek(SeekFrom::Start(length.saturating_sub(MAX_METADATA_BYTES)))?;
+        file.take(MAX_METADATA_BYTES).read_to_end(&mut bytes)?;
+        return Ok(dimensions_in_metadata(&bytes));
+    }
+    Ok(None)
+}
+
+fn dimensions_in_metadata(bytes: &[u8]) -> Option<(u16, u16)> {
     for index in 4..bytes.len().saturating_sub(32) {
         if !matches!(&bytes[index..index + 4], b"avc1" | b"hvc1" | b"hev1") {
             continue;
@@ -190,10 +206,10 @@ pub fn mp4_dimensions(path: &Path) -> Result<Option<(u16, u16)>> {
         let width = u16::from_be_bytes([bytes[index + 28], bytes[index + 29]]);
         let height = u16::from_be_bytes([bytes[index + 30], bytes[index + 31]]);
         if width > 0 && height > 0 {
-            return Ok(Some((width, height)));
+            return Some((width, height));
         }
     }
-    Ok(None)
+    None
 }
 
 pub fn videos_file() -> Result<PathBuf> {

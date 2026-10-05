@@ -1,7 +1,5 @@
 import { useEffect, useState, type MutableRefObject } from "react";
-import { invoke } from "@tauri-apps/api/core";
-import { getVersion } from "@tauri-apps/api/app";
-import { confirm } from "@tauri-apps/plugin-dialog";
+import { invoke, getVersion, confirm } from "./runtime";
 
 type UpdateStatus = {
   phase: string;

@@ -5,6 +5,7 @@ mod db;
 mod discord;
 mod discover;
 mod download;
+mod quality;
 mod tray;
 
 use crate::core::{default_loop, retry_videos};

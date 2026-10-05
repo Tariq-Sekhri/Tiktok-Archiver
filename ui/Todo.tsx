@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type MutableRefObject } from "react";
-import { invoke } from "@tauri-apps/api/core";
+import { invoke } from "./runtime";
 import { Check, FileText, LoaderCircle } from "lucide-react";
 
 export default function Todo({

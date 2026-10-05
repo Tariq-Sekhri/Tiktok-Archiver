@@ -230,26 +230,51 @@ main {
   min-width: 0;
 }
 .topbar {
-  height: 70px;
+  min-height: 70px;
+  position: sticky;
+  top: 0;
+  z-index: 20;
+  background: #101014;
   border-bottom: 1px solid var(--border);
   display: flex;
   align-items: center;
   justify-content: space-between;
-  padding: 0 34px;
+  padding: 12px 34px;
+  gap: 12px;
+  flex-wrap: wrap;
   font-size: 12px;
-}
-.topbar > span {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-}
-.breadcrumb {
-  color: #817b8c;
 }
 .top-actions {
   display: flex;
   align-items: center;
-  gap: 17px;
+  gap: 12px;
+  flex-wrap: wrap;
+  margin-left: auto;
+  justify-content: flex-end;
+}
+.header-status {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  flex: 1 1 220px;
+  min-width: 0;
+}
+.header-status strong {
+  font-size: 13px;
+  font-weight: 600;
+}
+.header-status small {
+  font-size: 11px;
+}
+.archiver-controls {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.archiver-controls button {
+  white-space: nowrap;
+  padding: 9px 12px;
 }
 .pill {
   display: inline-flex;
@@ -271,6 +296,9 @@ main {
   max-width: 1550px;
   margin: auto;
 }
+.library-content {
+  max-width: none;
+}
 .page-heading {
   display: flex;
   align-items: center;
@@ -289,43 +317,25 @@ main {
   margin-top: 10px;
   font-size: 13px;
 }
-.stats {
+.archive-summary {
   display: grid;
-  grid-template-columns: 1fr 1fr 1fr 1.35fr;
-  border: 1px solid var(--border);
-  background: var(--panel);
-  border-radius: 12px;
-  margin-bottom: 28px;
+  grid-template-columns: repeat(4, max-content);
+  gap: 8px 22px;
+  margin: 0 0 0 auto;
+  text-align: right;
+  font-size: 12px;
+  line-height: 1.5;
 }
-.stats > div {
-  padding: 22px 20px;
-  min-width: 0;
+.library-heading {
+  align-items: flex-start;
+  flex-wrap: wrap;
 }
-.stats > div + div {
-  border-left: 1px solid var(--border);
-}
-.stats span {
-  display: block;
-  color: #a5a0ae;
-  font-size: 11px;
-  margin-bottom: 12px;
-}
-.stats strong {
-  font-size: 27px;
-  font-weight: 600;
-  display: block;
-  letter-spacing: -0.5px;
-}
-.stats small {
-  display: block;
-  margin-top: 9px;
+.archive-summary dt {
+  color: var(--muted);
   font-size: 10px;
-  color: #767080;
 }
-.stats .stat-date {
-  font-size: 14px;
-  letter-spacing: 0;
-  padding: 6px 0;
+.archive-summary dd {
+  margin: 4px 0 0;
 }
 .library-toolbar {
   display: flex;
@@ -680,24 +690,6 @@ footer span {
 .panel > .primary {
   margin-top: 20px;
 }
-.status-banner {
-  display: flex;
-  align-items: center;
-  gap: 18px;
-  margin-bottom: 24px;
-}
-.status-orb {
-  background: #30213e;
-  border: 1px solid #4c345e;
-  color: var(--accent);
-  border-radius: 13px;
-  padding: 17px;
-  line-height: 0;
-}
-.status-banner p {
-  font-size: 12px;
-  margin-top: 6px;
-}
 .button-row {
   display: flex;
   flex-wrap: wrap;
@@ -788,12 +780,99 @@ footer span {
   padding: 10px 0 14px;
   border-bottom: 1px solid var(--border);
 }
+.discord-group {
+  margin-top: 20px;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  overflow: hidden;
+}
+.discord-group-heading {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  padding: 8px 18px;
+  background: rgba(167, 139, 250, 0.05);
+  flex-wrap: wrap;
+}
+.discord-group-heading .toggle-row {
+  flex: 0 0 auto;
+  min-width: 0;
+  padding: 0;
+  border: 0;
+}
+.discord-group-collapse {
+  padding: 16px 0;
+  flex: 1;
+  min-width: 200px;
+  justify-content: flex-start;
+  text-align: left;
+  background: transparent;
+  border: 0;
+}
+.discord-group-collapse svg {
+  flex-shrink: 0;
+}
+.discord-group-collapse:hover:not(:disabled) {
+  background: transparent;
+  border-color: transparent;
+}
+.discord-group-label strong {
+  font-size: 13px;
+  font-weight: 500;
+}
+.discord-group-label small {
+  display: block;
+  margin-top: 6px;
+  color: var(--muted);
+  font-size: 11px;
+  line-height: 1.5;
+}
+.discord-group-collapse[aria-expanded="true"] svg {
+  transform: rotate(90deg);
+}
+.discord-destinations[hidden] {
+  display: none;
+}
+.discord-destinations {
+  margin: 0 18px 0 32px;
+  padding-left: 18px;
+  border-left: 1px solid var(--border);
+}
+.discord-destinations .discord-row:last-child {
+  border-bottom: 0;
+}
+.discord-edit summary {
+  cursor: pointer;
+  color: #c0b7cc;
+  font-size: 12px;
+  padding: 5px 0;
+}
+.discord-edit[open] {
+  padding-bottom: 6px;
+}
 .discord-row .toggle-row {
   border: 0;
   padding: 7px 0;
 }
 .discord-row .field {
   margin-top: 7px;
+}
+.discord-add {
+  display: grid;
+  gap: 16px;
+  margin: 18px 0;
+  padding: 18px;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+}
+.discord-actions {
+  display: flex;
+  align-items: end;
+  gap: 12px;
+  margin-top: 12px;
+}
+.discord-actions .field {
+  flex: 1;
 }
 .upload-row {
   display: flex;
@@ -1170,8 +1249,19 @@ footer span {
   border: 1px solid #44374f;
   border-radius: 12px;
   padding: 23px;
-  width: 650px;
+  width: 92vw;
+  height: 92dvh;
   max-width: 100%;
+  max-height: calc(100dvh - 60px);
+  display: flex;
+  flex-direction: column;
+}
+.player-modal .modal-heading,
+.player-modal > button {
+  flex-shrink: 0;
+}
+.player-modal > button {
+  align-self: flex-start;
 }
 .modal-heading {
   display: flex;
@@ -1186,7 +1276,10 @@ footer span {
 .player-modal video {
   display: block;
   width: 100%;
-  height: 60vh;
+  flex: 1;
+  min-height: 0;
+  height: auto;
+  object-fit: contain;
   background: #09080c;
   margin-bottom: 17px;
 }
@@ -1222,10 +1315,7 @@ footer span {
     padding: 28px 24px;
   }
   .topbar {
-    padding: 0 24px;
-  }
-  .stats > div {
-    padding: 19px 13px;
+    padding: 12px 24px;
   }
   .filters {
     width: 100%;
@@ -1236,12 +1326,6 @@ footer span {
   }
   .search input {
     width: 100%;
-  }
-  .stats strong {
-    font-size: 23px;
-  }
-  .stats .stat-date {
-    font-size: 12px;
   }
 }
 @media (prefers-reduced-motion: reduce) {

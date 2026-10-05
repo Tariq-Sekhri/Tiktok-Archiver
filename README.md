@@ -18,6 +18,15 @@ Build a Windows installer with `npm run desktop:build` or `.\start.ps1 -Build`.
 The installer is under `src-tauri/target/release/bundle/nsis/`.
 Use `npm run tauri -- info` to inspect the toolchain.
 
+For fast browser UI development, run `npm run dev:browser` and open
+`http://localhost:1421`. The browser refreshes after UI changes finish compiling
+and after `npm run build` finishes successfully.
+This starts/connects the installed desktop with `--browser-dev`; the browser uses
+its real archive, settings, notes, and watcher controls. UI-only edits need no Rust
+rebuild. Backend edits still require building and replacing the desktop EXE.
+The optional backend bridge binds only to loopback, uses a per-process credential
+kept out of the browser, and reuses native command validation and persistence.
+
 ### Desktop screens
 
 - Setup: connect TikTok in Chrome, save the session with a button, select a folder,
@@ -149,11 +158,15 @@ download_fav: false
 
 ### Discord uploads (optional, per creator)
 
-Uploads use Discord incoming webhooks. Each creator has an independent `enabled`
-flag, which defaults to `false` when omitted. Users without an entry never upload.
+Uploads use Discord incoming webhooks. In the desktop Discord page, click **Add
+destination**, paste the URL, and choose a creator or **My Favorites**. Only added
+destinations appear, and webhook URLs remain visible. Each source can have several
+destinations, each with its own `enabled` flag (off by default). Save Discord
+settings after adding, editing, enabling, or removing destinations.
 Create a webhook in the target channel and keep its URL in the ignored local
 `config.yaml`; treat the URL as a secret. Several users may share one webhook,
-or each user may post to a different channel.
+or one user may post to several channels. Older single-destination settings still
+load automatically; saving in the desktop writes destination lists.
 
 ```yaml
 accounts:
@@ -163,14 +176,16 @@ download_dir: downloads
 discord_max_upload_bytes: 10000000 # 10 MB cutoff
 discord_uploads:
   example_creator:
-    enabled: false # set true to upload future completed downloads
-    webhook_url: "https://discord.com/api/webhooks/WEBHOOK_ID/WEBHOOK_TOKEN"
+    - enabled: false # set true to upload future completed downloads
+      webhook_url: "https://discord.com/api/webhooks/WEBHOOK_ID/WEBHOOK_TOKEN"
+    - enabled: false
+      webhook_url: "https://discord.com/api/webhooks/SECOND_ID/SECOND_TOKEN"
   another_creator:
-    enabled: false
-    webhook_url: "https://discord.com/api/webhooks/OTHER_ID/OTHER_TOKEN"
+    - enabled: false
+      webhook_url: "https://discord.com/api/webhooks/OTHER_ID/OTHER_TOKEN"
   favorite:
-    enabled: false # independent of creator uploads; requires download_fav: true
-    webhook_url: "https://discord.com/api/webhooks/FAVORITES_ID/FAVORITES_TOKEN"
+    - enabled: false # independent of creator uploads; requires download_fav: true
+      webhook_url: "https://discord.com/api/webhooks/FAVORITES_ID/FAVORITES_TOKEN"
 ```
 
 Newly completed profile downloads and linked copies are routed by the video's
@@ -183,7 +198,9 @@ without affecting the local archive.
 Default/dev mode runs a separate upload worker. `state/discord_uploads.json`
 persists queued jobs, attempts, confirmed message IDs, skipped files, and failures; it does
 not store webhook tokens. Jobs resume after restart and pause when their creator
-is disabled. Targeted `retry` mode queues completed videos for the next watcher
+or destination is disabled. Removed destinations leave their pending jobs paused,
+and editing a URL never redirects a queued job to a different channel.
+Targeted `retry` mode queues completed videos for the next watcher
 run. Profile/Favorites copies sharing a webhook and thread upload only once;
 different destinations receive their own copy. Each video gets one upload attempt
 per destination. Network errors, server errors, rate limits, and other failures
@@ -232,6 +249,8 @@ Each poll cycle:
 Each completed file is written as a partial file, checked for a valid MP4 container, then moved into place. Failed downloads retain durable retry state and are paused after the configured failure threshold.
 
 Valid videos are saved regardless of resolution. Their actual width and height are persisted in `state/seen_videos.json`, so future quality comparisons can use any threshold without migrating stored quality labels.
+
+While the desktop watcher is running, videos with a shorter edge below 1080 pixels are eligible for provider checks every hour. Per-video check times survive restarts in `state/quality_checks.json`. Checks run after normal polling in bounded batches, so an overdue backlog may take several polls. Older files without dimensions are measured gradually. A verified higher-resolution MP4 replaces every local copy while preserving download dates and status. Failed or lower-resolution responses leave the current files intact. Upgrades never enqueue Discord uploads. The compact `state/archiver.log` records each replacement's video ID, old and new dimensions, and provider, plus a summary of each check batch.
 
 If every poll cycle fails 5 times in a row, the critical failure is first recorded durably and the Chrome processes using this archiver's `state/tiktok_profile` are terminated. The process then exits so PM2 can restart it. If another critical failure occurs before a successful poll, the app also shows a Windows critical-error message.
 

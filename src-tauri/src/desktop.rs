@@ -26,6 +26,30 @@ use tauri_plugin_autostart::ManagerExt as AutostartExt;
 use tauri_plugin_opener::OpenerExt;
 
 type GuiResult<T> = std::result::Result<T, String>;
+
+/// The opt-in browser bridge shares validation, locks, runtime, and persistence
+/// with native commands instead of running a second archiver or copying state.
+pub(crate) async fn browser_invoke(app: AppHandle, request: Value) -> GuiResult<Value> {
+    use crate::browser_dev::arg;
+    let args = &request["args"];
+    let state = app.state::<Desktop>();
+    match request["command"].as_str().unwrap_or_default() {
+        "snapshot" => return snapshot(app.clone()).await,
+        "save_config" => save_config(app.clone(), state, args["value"].clone())?,
+        "save_preferences" => save_preferences(app.clone(), state, arg(args,"value")?, arg(args,"autostart")?)?,
+        "engine_action" => engine_action(app.clone(), state, arg(args,"action")?, arg(args,"ids")?)?,
+        "sign_out" => sign_out(state)?,
+        "get_notes" => return get_notes(state).map(Value::String),
+        "save_notes" => save_notes(state, arg(args,"text")?)?,
+        "open_location" => open_location(app.clone(), state, arg(args,"kind")?, arg(args,"id")?, arg(args,"source")?)?,
+        "export_diagnostics" => export_diagnostics(state, arg(args,"path")?)?,
+        "check_update" => return serde_json::to_value(crate::updates::check_update(app.clone()).await?).map_err(|e| e.to_string()),
+        "update_status" => return serde_json::to_value(crate::updates::update_status(app.clone())).map_err(|e| e.to_string()),
+        "install_update" => crate::updates::install_update(app.clone()).await?,
+        _ => return Err("Unknown browser command".into()),
+    }
+    Ok(Value::Null)
+}
 fn gui<T>(result: Result<T>) -> GuiResult<T> {
     result.map_err(|e| format!("{e:#}"))
 }
@@ -188,17 +212,19 @@ fn validate_config(mut value: Config) -> Result<Config> {
     {
         bail!("Select TTSave and/or Documentaves as download providers");
     }
-    for (source, upload) in &value.discord_uploads {
+    for (source, uploads) in &value.discord_uploads {
         if source != "favorite" {
             normalize_creator(source)?;
         }
-        if upload.enabled || !upload.webhook_url.is_empty() {
-            let url = &upload.webhook_url;
-            if !(url.starts_with("https://discord.com/api/webhooks/")
-                || url.starts_with("https://discordapp.com/api/webhooks/"))
-                || url.contains(char::is_whitespace)
-            {
-                bail!("Use a Discord incoming webhook URL for {source}");
+        for upload in uploads {
+            if upload.enabled || !upload.webhook_url.is_empty() {
+                let url = &upload.webhook_url;
+                if !(url.starts_with("https://discord.com/api/webhooks/")
+                    || url.starts_with("https://discordapp.com/api/webhooks/"))
+                    || url.contains(char::is_whitespace)
+                {
+                    bail!("Use a Discord incoming webhook URL for {source}");
+                }
             }
         }
     }
@@ -395,6 +421,7 @@ fn snapshot_data(app: &AppHandle, state: &Desktop) -> GuiResult<Value> {
                     videos.push(json!({ "id": video.id.to_string(), "creator": video.username, "source": source, "favorite": video.is_fav, "url": video.url, "status": status, "resolution": video.resolution, "downloaded_at": video.download_date.map(|d| d.to_string()), "path": path, "bytes": size, "available": video.source_available }));
                 }
             }
+            let mut videos = crate::library::deduplicate_videos(videos);
             videos.sort_by(|a, b| {
                 b["id"]
                     .as_str()
@@ -732,7 +759,14 @@ fn open_location(
                     app.opener().reveal_item_in_dir(path)?;
                     return Ok(());
                 }
-                path
+                if !path.is_file() {
+                    bail!("This video is no longer available locally");
+                }
+                // Desktop playback opens the existing TMS library entry. The
+                // built-in preview, archive files, and engine remain unchanged.
+                let url = tms_video_url(Path::new(&cfg.download_dir), video)?;
+                app.opener().open_url(url.as_str(), None::<&str>)?;
+                return Ok(());
             }
             _ => bail!("Unknown location"),
         };
@@ -740,6 +774,67 @@ fn open_location(
             .open_path(path.to_string_lossy(), None::<&str>)?;
         Ok(())
     })())
+}
+
+fn tms_video_url(download_dir: &Path, video: &Video) -> Result<tauri::Url> {
+    let library = download_dir
+        .file_name()
+        .and_then(|name| name.to_str())
+        .filter(|name| !name.is_empty())
+        .ok_or_else(|| anyhow!("The archive folder needs a matching library in TMS"))?;
+    let folder = if video.is_fav {
+        "favs"
+    } else {
+        &video.username
+    };
+    let filename = format!("{}.mp4", video.id);
+    let media_path = format!("{library}/{folder}/{filename}");
+    let mut media = tauri::Url::parse("http://localhost:3000/media/")?;
+    media
+        .path_segments_mut()
+        .unwrap()
+        .pop_if_empty()
+        .push(library)
+        .push(folder)
+        .push(&filename);
+    let mut url = tauri::Url::parse("http://localhost:3000/watch")?;
+    url.query_pairs_mut()
+        .append_pair("src", media.path())
+        .append_pair("path", &media_path)
+        .append_pair("name", &filename)
+        .append_pair("folder", &format!("{library}/{folder}"))
+        .append_pair("kind", "video")
+        .append_pair("play", "1");
+    Ok(url)
+}
+
+#[cfg(test)]
+mod player_tests {
+    use super::*;
+
+    #[test]
+    fn tms_links_target_the_exact_creator_and_favorites_library_entries() {
+        let mut video = Video::new(
+            "https://www.tiktok.com/@alice/video/123".into(),
+            123,
+            "alice".into(),
+        );
+        for (favorite, folder) in [(false, "alice"), (true, "favs")] {
+            video.is_fav = favorite;
+            let url =
+                tms_video_url(Path::new("C:/MediaServer/Tiktok Archiver"), &video).unwrap();
+            assert_eq!(url.origin().ascii_serialization(), "http://localhost:3000");
+            assert_eq!(url.path(), "/watch");
+            let params: HashMap<_, _> = url.query_pairs().into_owned().collect();
+            assert_eq!(
+                params["src"],
+                format!("/media/Tiktok%20Archiver/{folder}/123.mp4")
+            );
+            assert_eq!(params["path"], format!("Tiktok Archiver/{folder}/123.mp4"));
+            assert_eq!(params["play"], "1");
+            assert_eq!(params["kind"], "video");
+        }
+    }
 }
 
 fn tail(path: &Path, limit: u64) -> Result<String> {
@@ -753,17 +848,68 @@ fn tail(path: &Path, limit: u64) -> Result<String> {
     file.read_to_end(&mut bytes)?;
     Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
+
+fn last_successful_check(root: &Path) -> Option<String> {
+    // Restore header status after a desktop restart from the bounded support
+    // logs, so installing a build does not erase the last successful check.
+    for name in ["archiver.log", "archiver.previous.log"] {
+        let Ok(contents) = tail(&root.join("state").join(name), 64 * 1024) else {
+            continue;
+        };
+        for line in contents.lines().rev() {
+            if !line.contains(" INFO poll cycle succeeded:") {
+                continue;
+            }
+            let timestamp =
+                chrono::NaiveDateTime::parse_from_str(line.get(..19)?, "%Y-%m-%d %H:%M:%S").ok()?;
+            return timestamp
+                .and_local_timezone(chrono::Local)
+                .single()
+                .map(|value| value.to_rfc3339());
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod header_status_tests {
+    use super::*;
+
+    #[test]
+    fn restores_success_from_current_or_rotated_log_without_using_failed_checks() {
+        let root = std::env::temp_dir().join(format!(
+            "tta-header-status-{}-{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap()
+        ));
+        let state = root.join("state");
+        fs::create_dir_all(&state).unwrap();
+        let current = state.join("archiver.log");
+        let previous = state.join("archiver.previous.log");
+        fs::write(&current, "2026-10-04 22:31:00 INFO poll cycle succeeded: elapsed_ms=1000\n2026-10-04 22:36:00 INFO poll cycle finished with 1 error(s): elapsed_ms=1000\n").unwrap();
+        assert!(last_successful_check(&root)
+            .unwrap()
+            .starts_with("2026-10-04T22:31:00"));
+        fs::rename(&current, &previous).unwrap();
+        fs::write(&current, "2026-10-04 22:36:00 ERROR temporary failure\n").unwrap();
+        assert!(last_successful_check(&root)
+            .unwrap()
+            .starts_with("2026-10-04T22:31:00"));
+        fs::remove_file(current).unwrap();
+        fs::remove_file(previous).unwrap();
+        fs::remove_dir(state).unwrap();
+        fs::remove_dir(root).unwrap();
+    }
+}
 #[tauri::command]
 fn read_logs(state: State<Desktop>, level: String) -> GuiResult<String> {
     gui((|| {
         let file = match level.as_str() {
-            "info" => "info.log",
-            "errors" => "error.log",
-            "critical" => "criticalfail.log",
+            "info" | "errors" | "critical" => "archiver.log",
             "diagnostic" => "diagnostic.log",
             _ => bail!("Unknown log type"),
         };
-        tail(&state.root.join("state").join(file), 200_000)
+        tail(&state.root.join("state").join(file), 64 * 1024)
     })())
 }
 #[tauri::command]
@@ -774,14 +920,9 @@ fn export_diagnostics(state: State<Desktop>, path: String) -> GuiResult<()> {
             "TikTok Archiver desktop 2.0.0\nExported: {}\n\n",
             chrono::Local::now().to_rfc3339()
         );
-        for name in [
-            "info.log",
-            "error.log",
-            "criticalfail.log",
-            "diagnostic.log",
-        ] {
-            let mut contents = tail(&state.root.join("state").join(name), 100_000)?;
-            for upload in cfg.discord_uploads.values() {
+        for name in ["archiver.log", "archiver.previous.log", "diagnostic.log"] {
+            let mut contents = tail(&state.root.join("state").join(name), 64 * 1024)?;
+            for upload in cfg.discord_uploads.values().flatten() {
                 if !upload.webhook_url.is_empty() {
                     contents = contents.replace(&upload.webhook_url, "[webhook removed]");
                 }
@@ -834,10 +975,7 @@ fn supervise(app: AppHandle) {
                 }
                 .into();
             } else if !stopped {
-                runtime.last_error = Some(format!(
-                    "{} stopped unexpectedly. Check Activity for details.",
-                    mode
-                ));
+                runtime.last_error = Some(format!("{} stopped unexpectedly.", mode));
                 runtime.phase = "Needs attention".into();
                 if matches!(mode.as_str(), "watch" | "dev") {
                     runtime.failures += 1;
@@ -877,7 +1015,7 @@ fn supervise(app: AppHandle) {
             if let Some(job) = job {
                 if let Err(error) = start_child(&app, &mut runtime, job) {
                     runtime.last_error = Some(error.to_string());
-                    runtime.phase = "Could not start · see Activity".into();
+                    runtime.phase = "Could not start the archiver".into();
                     runtime.wanted_watch = false;
                 }
             }
@@ -920,7 +1058,12 @@ pub(crate) fn cancel_update(app: &AppHandle) {
 
 pub fn run() {
     let builder = tauri::Builder::default()
-        .plugin(tauri_plugin_single_instance::init(|app, _, _| show_main(app)))
+        .plugin(tauri_plugin_single_instance::init(|app, args, _| {
+            if args.iter().any(|arg| arg == "--browser-dev") {
+                let _ = crate::browser_dev::start(app.clone(), &app.state::<Desktop>().root);
+            }
+            show_main(app);
+        }))
         .plugin(tauri_plugin_autostart::init(tauri_plugin_autostart::MacosLauncher::LaunchAgent, Some(vec!["--background"])))
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
@@ -938,10 +1081,13 @@ pub fn run() {
                 atomic_write_text(&path, &serde_yaml::to_string(&cfg)?)?;
             }
             let prefs: Preferences = if root.join("desktop.json").exists() { serde_json::from_reader(fs::File::open(root.join("desktop.json"))?)? } else { Preferences::default() };
-            let mut runtime = Runtime::default(); runtime.wanted_watch = prefs.setup_complete && prefs.watcher_enabled && has_session(&root);
+            let mut runtime = Runtime::default(); runtime.last_success = last_successful_check(&root); runtime.wanted_watch = prefs.setup_complete && prefs.watcher_enabled && has_session(&root);
             app.asset_protocol_scope().allow_directory(config(&root)?.download_dir, true)?;
             let show = !std::env::args().any(|s| s == "--background") || !prefs.setup_complete;
             app.manage(Desktop { root, prefs: Mutex::new(prefs), runtime: Mutex::new(runtime), write_lock: Mutex::new(()), library: Mutex::new(None) });
+            if std::env::args().any(|arg| arg == "--browser-dev") {
+                crate::browser_dev::start(app.handle().clone(), &app.state::<Desktop>().root)?;
+            }
             let open = MenuItem::with_id(app, "open", "Open TikTok Archiver", true, None::<&str>)?;
             let check = MenuItem::with_id(app, "check", "Check now", true, None::<&str>)?;
             let pause = MenuItem::with_id(app, "pause", "Pause", true, None::<&str>)?;

@@ -83,43 +83,59 @@ pub fn enqueue_download(video: &Video) {
 fn enqueue(video: &Video) -> Result<()> {
     let config = load_config()?;
     let source = upload_source(video);
-    let Some(user) = config
-        .discord_uploads
-        .get(source)
-        .filter(|user| user.enabled)
-    else {
+    // Desktop source switches gate new jobs while retaining webhook preferences.
+    if !config.discord_source_is_enabled(source) {
+        return Ok(());
+    }
+    let Some(destinations) = config.discord_uploads.get(source) else {
         return Ok(());
     };
-    let key = upload_key(source, &user.webhook_url, video.id);
+    if !destinations.iter().any(|user| user.enabled) {
+        return Ok(());
+    }
     let path = video.file_path()?;
     let mut jobs = queue()?
         .lock()
         .map_err(|_| anyhow!("Discord queue lock failed"))?;
-    if let Some(existing) = jobs.get_mut(&key) {
-        // Prefer the latest available copy if the creator/favorites copy moved.
-        if existing.status == UploadStatus::Pending && !existing.path.is_file() {
-            existing.path = path;
-            save_queue(&jobs)?;
-        }
-        return Ok(());
-    }
+    // Desktop fan-out keeps a separate durable attempt for each destination;
+    // the existing destination/video keys still deduplicate shared channels.
     let mut updated = jobs.clone();
-    updated.insert(
-        key,
-        UploadJob {
-            id: video.id,
-            username: video.username.clone(),
-            upload_source: source.to_string(),
-            url: video.url.clone(),
-            path,
-            status: UploadStatus::Pending,
-            attempts: 0,
-            message_id: None,
-        },
-    );
+    add_destination_jobs(&mut updated, video, &path, destinations);
     save_queue(&updated)?;
     *jobs = updated;
     Ok(())
+}
+
+fn add_destination_jobs(
+    jobs: &mut BTreeMap<String, UploadJob>,
+    video: &Video,
+    path: &Path,
+    destinations: &[DiscordUploadConfig],
+) {
+    let source = upload_source(video);
+    for user in destinations.iter().filter(|user| user.enabled) {
+        let key = upload_key(source, &user.webhook_url, video.id);
+        if let Some(existing) = jobs.get_mut(&key) {
+            // Prefer the latest available copy if the creator/favorites copy moved.
+            if existing.status == UploadStatus::Pending && !existing.path.is_file() {
+                existing.path = path.to_path_buf();
+            }
+            continue;
+        }
+        jobs.insert(
+            key,
+            UploadJob {
+                id: video.id,
+                username: video.username.clone(),
+                upload_source: source.to_string(),
+                url: video.url.clone(),
+                path: path.to_path_buf(),
+                status: UploadStatus::Pending,
+                attempts: 0,
+                message_id: None,
+            },
+        );
+    }
 }
 
 fn upload_source(video: &Video) -> &str {
@@ -181,7 +197,9 @@ pub fn start_worker() {
 fn process_next(client: &Client) -> Result<()> {
     let config = load_config()?;
     // Do not even create Discord state when all users are disabled.
-    if !config.discord_uploads.values().any(|user| user.enabled) {
+    if !config.discord_uploads.iter().any(|(source, users)| {
+        config.discord_source_is_enabled(source) && users.iter().any(|user| user.enabled)
+    }) {
         return Ok(());
     }
     let selected = {
@@ -194,8 +212,15 @@ fn process_next(client: &Client) -> Result<()> {
             } else {
                 &job.upload_source
             };
-            let user = config.discord_uploads.get(source)?;
-            can_attempt(job, user).then(|| (key.clone(), job.clone(), user.clone()))
+            // Match the queued destination rather than the first configured URL.
+            // Desktop master switches also pause jobs queued before disabling.
+            if !config.discord_source_is_enabled(source) {
+                return None;
+            }
+            // Removing/disabling a destination pauses its pending jobs, while
+            // adding another channel never redirects an existing upload to it.
+            let user = matching_destination(key, job, source, config.discord_uploads.get(source)?)?;
+            Some((key.clone(), job.clone(), user.clone()))
         })
     };
     let Some((key, mut job, user)) = selected else {
@@ -248,6 +273,17 @@ fn process_next(client: &Client) -> Result<()> {
     // Keep confirmed success in memory even if persisting the receipt fails.
     jobs.insert(key, job);
     save_queue(&jobs)
+}
+
+fn matching_destination<'a>(
+    key: &str,
+    job: &UploadJob,
+    source: &str,
+    destinations: &'a [DiscordUploadConfig],
+) -> Option<&'a DiscordUploadConfig> {
+    destinations
+        .iter()
+        .find(|user| can_attempt(job, user) && upload_key(source, &user.webhook_url, job.id) == key)
 }
 
 fn webhook_url(raw: &str) -> Result<Url> {
@@ -377,6 +413,93 @@ mod tests {
     }
 
     #[test]
+    fn legacy_and_multiple_destination_configs_keep_their_enabled_flags() {
+        let config: crate::db::config::Config = serde_yaml::from_str("accounts: [alice]\ndownload_dir: downloads\ndiscord_uploads:\n  alice:\n    enabled: true\n    webhook_url: https://discord.com/api/webhooks/123/token\n  favorite:\n    - enabled: false\n      webhook_url: https://discord.com/api/webhooks/456/token\n    - enabled: true\n      webhook_url: https://discord.com/api/webhooks/789/token\n").unwrap();
+        assert_eq!(config.discord_uploads["alice"].len(), 1);
+        assert!(config.discord_uploads["alice"][0].enabled);
+        assert_eq!(config.discord_uploads["favorite"].len(), 2);
+        assert!(!config.discord_uploads["favorite"][0].enabled);
+        assert!(config.discord_uploads["favorite"][1].enabled);
+        let roundtrip: crate::db::config::Config =
+            serde_json::from_str(&serde_json::to_string(&config).unwrap()).unwrap();
+        assert_eq!(roundtrip.discord_uploads["favorite"].len(), 2);
+    }
+
+    #[test]
+    fn desktop_source_switch_and_nicknames_roundtrip_without_changing_webhook_flags() {
+        let mut config: crate::db::config::Config = serde_yaml::from_str(
+            "accounts: [alice]\ndownload_dir: downloads\ndiscord_uploads:\n  alice:\n    - enabled: true\n      nickname: Archive channel\n      webhook_url: placeholder\n    - enabled: false\n      webhook_url: other\n",
+        ).unwrap();
+        assert!(config.discord_source_is_enabled("alice"));
+        config.discord_source_enabled.insert("alice".into(), false);
+        let saved = serde_yaml::to_string(&config).unwrap();
+        let mut reloaded: crate::db::config::Config = serde_yaml::from_str(&saved).unwrap();
+        assert!(!reloaded.discord_source_is_enabled("alice"));
+        assert!(reloaded.discord_source_is_enabled("favorite"));
+        assert_eq!(
+            reloaded.discord_uploads["alice"][0].nickname,
+            "Archive channel"
+        );
+        assert!(reloaded.discord_uploads["alice"][1].nickname.is_empty());
+        reloaded.discord_source_enabled.insert("alice".into(), true);
+        assert!(reloaded.discord_source_is_enabled("alice"));
+        assert!(reloaded.discord_uploads["alice"][0].enabled);
+        assert!(!reloaded.discord_uploads["alice"][1].enabled);
+    }
+
+    #[test]
+    fn multiple_destinations_queue_and_route_independently_without_retries() {
+        let mut video = Video::new(
+            "https://www.tiktok.com/@alice/video/123".into(),
+            123,
+            "alice".into(),
+        );
+        let destinations = vec![
+            DiscordUploadConfig {
+                nickname: String::new(),
+                enabled: true,
+                webhook_url: "https://discord.com/api/webhooks/456/token".into(),
+            },
+            DiscordUploadConfig {
+                nickname: String::new(),
+                enabled: true,
+                webhook_url: "https://discord.com/api/webhooks/789/token".into(),
+            },
+            DiscordUploadConfig {
+                nickname: String::new(),
+                enabled: false,
+                webhook_url: "https://discord.com/api/webhooks/999/token".into(),
+            },
+        ];
+        let mut jobs = BTreeMap::new();
+        add_destination_jobs(&mut jobs, &video, Path::new("video.mp4"), &destinations);
+        assert_eq!(jobs.len(), 2);
+        for (key, job) in &jobs {
+            let target = matching_destination(key, job, "alice", &destinations).unwrap();
+            assert_eq!(*key, upload_key("alice", &target.webhook_url, 123));
+            assert!(matching_destination(key, job, "alice", &[]).is_none());
+        }
+        let first_key = upload_key("alice", &destinations[0].webhook_url, 123);
+        let first = jobs.get_mut(&first_key).unwrap();
+        first.status = UploadStatus::Failed;
+        first.attempts = 1;
+        add_destination_jobs(&mut jobs, &video, Path::new("video.mp4"), &destinations);
+        assert_eq!(jobs.len(), 2);
+        assert_eq!(jobs[&first_key].attempts, 1);
+        assert!(
+            matching_destination(&first_key, &jobs[&first_key], "alice", &destinations).is_none()
+        );
+        let second_key = upload_key("alice", &destinations[1].webhook_url, 123);
+        assert!(
+            matching_destination(&second_key, &jobs[&second_key], "alice", &destinations[..1])
+                .is_none()
+        );
+        video.is_fav = true;
+        add_destination_jobs(&mut jobs, &video, Path::new("favorite.mp4"), &destinations);
+        assert_eq!(jobs.len(), 2);
+    }
+
+    #[test]
     fn favorites_route_independently_and_shared_destinations_deduplicate() {
         let mut video = Video::new(
             "https://www.tiktok.com/@other/video/123".into(),
@@ -401,6 +524,7 @@ mod tests {
     #[test]
     fn attempted_and_failed_uploads_are_never_eligible_after_restart() {
         let user = DiscordUploadConfig {
+            nickname: String::new(),
             enabled: true,
             webhook_url: String::new(),
         };
@@ -443,6 +567,7 @@ mod tests {
     #[ignore = "posts one real video; requires explicitly provided webhook and file"]
     fn live_webhook_upload() {
         let user = DiscordUploadConfig {
+            nickname: String::new(),
             enabled: true,
             webhook_url: std::env::var("TTA_DISCORD_TEST_WEBHOOK").expect("test webhook"),
         };

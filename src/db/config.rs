@@ -19,18 +19,63 @@ pub struct Config {
     #[serde(default = "default_download_providers")]
     pub download_providers: Vec<String>,
     /// Omitted users and omitted enabled flags never upload.
+    #[serde(default, deserialize_with = "deserialize_discord_uploads")]
+    pub discord_uploads: HashMap<String, Vec<DiscordUploadConfig>>,
+    // Desktop master switches pause a source without overwriting destination flags.
+    // Missing entries preserve uploads from existing desktop and legacy configs.
     #[serde(default)]
-    pub discord_uploads: HashMap<String, DiscordUploadConfig>,
+    pub discord_source_enabled: HashMap<String, bool>,
     #[serde(default = "default_discord_max_upload_bytes")]
     pub discord_max_upload_bytes: u64,
 }
 
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub struct DiscordUploadConfig {
+    // Desktop display metadata only; routing still uses the webhook URL.
+    #[serde(default)]
+    pub nickname: String,
     #[serde(default)]
     pub enabled: bool,
     #[serde(default)]
     pub webhook_url: String,
+}
+
+impl Config {
+    pub fn discord_source_is_enabled(&self, source: &str) -> bool {
+        self.discord_source_enabled
+            .get(source)
+            .copied()
+            .unwrap_or(true)
+    }
+}
+
+// Desktop destinations allow several channels per source. Accept the original
+// single-webhook YAML too, so existing PM2/desktop settings keep their flags.
+fn deserialize_discord_uploads<'de, D>(
+    deserializer: D,
+) -> std::result::Result<HashMap<String, Vec<DiscordUploadConfig>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Destinations {
+        Many(Vec<DiscordUploadConfig>),
+        Legacy(DiscordUploadConfig),
+    }
+    let values = HashMap::<String, Destinations>::deserialize(deserializer)?;
+    Ok(values
+        .into_iter()
+        .map(|(source, value)| {
+            (
+                source,
+                match value {
+                    Destinations::Many(rows) => rows,
+                    Destinations::Legacy(row) => vec![row],
+                },
+            )
+        })
+        .collect())
 }
 
 fn default_discord_max_upload_bytes() -> u64 {

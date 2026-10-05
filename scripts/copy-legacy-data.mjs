@@ -167,8 +167,9 @@ config.accounts = (config.accounts ?? []).map(
 config.download_dir = targetArchive;
 config.download_fav = false;
 config.poll_accounts = false;
-for (const upload of Object.values(config.discord_uploads ?? {}))
-  upload.enabled = false;
+for (const value of Object.values(config.discord_uploads ?? {}))
+  for (const upload of Array.isArray(value) ? value : [value])
+    upload.enabled = false;
 await fs.writeFile(
   path.join(destination, "config.yaml"),
   YAML.stringify(config),

@@ -6,6 +6,7 @@ pub mod db;
 pub mod discord;
 pub mod discover;
 pub mod download;
+pub mod quality;
 
 use std::sync::OnceLock;
 pub static DEV_MODE: OnceLock<bool> = OnceLock::new();
@@ -36,6 +37,11 @@ pub fn run_worker(args: &[String]) -> anyhow::Result<()> {
         Ok(values)
     };
     let _ = DEV_MODE.set(mode == "dev" || mode == "retry");
+    // A manual quality-only operation never starts the Discord worker. Keep
+    // blocking provider requests outside the async runtime as in scheduled checks.
+    if mode == "quality-check" {
+        return quality::check_selected(&ids()?);
+    }
     let runtime = tokio::runtime::Runtime::new()?;
     runtime.block_on(async {
         match mode {

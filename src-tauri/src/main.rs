@@ -1,5 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 mod desktop;
+mod browser_dev;
+mod library;
 mod notes;
 mod updates;
 

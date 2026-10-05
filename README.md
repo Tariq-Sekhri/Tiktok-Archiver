@@ -35,7 +35,9 @@ kept out of the browser, and reuses native command validation and persistence.
 The installed desktop serves the same interface at **http://localhost:1422**
 (also **http://127.0.0.1:1422**), including archive video playback, settings,
 notes, and runner controls. The UI is embedded in the EXE; no Node.js or Vite
-server is needed for installed browser access. Keep the desktop running, including
+server is needed for installed browser access. Phone layouts use bottom navigation,
+larger touch controls, stacked forms, and a compact video grid.
+Keep the desktop running, including
 in the tray; its Windows startup setting starts the browser interface too.
 Native folder pickers, Chrome login, and filesystem-opening actions run on the
 Windows host. Remote browsers enter host filesystem paths when prompted.

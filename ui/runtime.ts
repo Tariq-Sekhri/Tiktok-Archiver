@@ -1,0 +1,30 @@
+import { invoke as nativeInvoke, convertFileSrc as nativeFileSrc, isTauri } from "@tauri-apps/api/core";
+import { listen as nativeListen, type EventCallback } from "@tauri-apps/api/event";
+import { getVersion as nativeVersion } from "@tauri-apps/api/app";
+import { open as nativeOpen, confirm as nativeConfirm } from "@tauri-apps/plugin-dialog";
+import { version } from "../package.json";
+
+export const isBrowserPreview = import.meta.env.DEV && import.meta.env.MODE === "browser";
+export const isAppAvailable = () => isTauri() || isBrowserPreview;
+export async function invoke<T>(command: string, args: Record<string, unknown> = {}): Promise<T> {
+  if (!isBrowserPreview) return nativeInvoke<T>(command, args);
+  const response = await fetch("/__preview/invoke", {
+    method: "POST", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ command, args }),
+  });
+  const result = await response.json();
+  if (!response.ok) throw new Error(result.error || "Browser preview request failed");
+  return result as T;
+}
+export const convertFileSrc = (path: string) => isBrowserPreview
+  ? `/__preview/media?path=${encodeURIComponent(path)}` : nativeFileSrc(path);
+export async function listen<T>(event: string, handler: EventCallback<T>) {
+  return isBrowserPreview ? () => {} : nativeListen(event, handler);
+}
+export const getVersion = () => isBrowserPreview ? Promise.resolve(version) : nativeVersion();
+export async function open(options: Parameters<typeof nativeOpen>[0] = {}) {
+  return isBrowserPreview ? window.prompt(options?.title || "Enter a local path") : nativeOpen(options);
+}
+export async function confirm(message: string, options?: Parameters<typeof nativeConfirm>[1]) {
+  return isBrowserPreview ? window.confirm(message) : nativeConfirm(message, options);
+}

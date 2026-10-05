@@ -1,4 +1,127 @@
-## Tiktok Archiver
+# TikTok Archiver desktop 2.0
+
+The `2.0` branch adds a Tauri desktop app around the existing Rust archiver.
+The desktop does not replace, deploy to, or restart an existing PM2 installation.
+
+### Desktop development
+
+Requires Windows, Google Chrome, Node.js, Rust, and the Tauri Windows prerequisites
+(Visual Studio C++ build tools and WebView2).
+
+```powershell
+npm ci
+.\start.ps1
+# or: npm start
+```
+
+Build a Windows installer with `npm run desktop:build` or `.\start.ps1 -Build`.
+The installer is under `src-tauri/target/release/bundle/nsis/`.
+Use `npm run tauri -- info` to inspect the toolchain.
+
+For fast browser UI development, run `npm run dev:browser` and open
+`http://localhost:1421`. The browser refreshes after UI changes finish compiling
+and after `npm run build` finishes successfully.
+This starts/connects the installed desktop with `--browser-dev`; the browser uses
+its real archive, settings, notes, and watcher controls. UI-only edits need no Rust
+rebuild. Backend edits still require building and replacing the desktop EXE.
+The optional backend bridge binds only to loopback, uses a per-process credential
+kept out of the browser, and reuses native command validation and persistence.
+
+### Desktop screens
+
+- Setup: connect TikTok in Chrome, save the session with a button, select a folder,
+  add creators, enable Favorites, and choose whether to start with Windows.
+  Setup can be closed and reopened without signing in.
+- Library: browse and filter discovered videos, play local MP4s, open them in the
+  system video player, reveal files, and retry missing or failed downloads.
+- Creators: add usernames or profile links, pause/remove creators, and control
+  profile polling and Favorites. Saved files remain when a creator is removed.
+- Activity: live engine output, status, check now, pause/resume, and graceful stop.
+- Discord: per-creator and Favorites webhooks, upload size, and persisted history.
+  The existing opt-in and one-attempt upload behavior is unchanged.
+- Todo: a freeform scratchpad like Time Tracker's Notes screen. The current
+  `todo.md` is copied into `todo-notes.txt` once when desktop notes are first opened.
+  Notes autosave, flush before quitting, and keep the previous save on disk.
+  There is no import feature; subsequent edits only affect the app's notes.
+- Settings: reconnect/sign out, download folder, Windows startup, close-to-tray,
+  visible-browser troubleshooting, and signed in-app updates.
+- Advanced: validated YAML editing, provider selection/order, detailed logs,
+  sanitized diagnostic export, exact-video retry, and Favorites cache recovery.
+
+### Desktop data and startup
+
+Desktop data lives in `%LOCALAPPDATA%/ca.sekhrit.tiktok-archiver/`; development
+builds use its `development/` subfolder. Config, cookies, Chrome profile, archive
+state, logs, preferences, and notes are separate from the legacy executable's files.
+Existing PM2 settings and downloads are not automatically migrated or shared.
+Keep each running installation's download folder separate.
+
+Windows startup uses Tauri's autostart plugin with `--background`: after setup,
+the window stays hidden in the tray while the watcher starts. The option is
+enabled by default in the wizard and can be changed in Settings. No PM2 or
+custom scheduled-task/startup script is needed for installed desktop operation.
+`start.ps1` is only the development/build launcher.
+
+For a requested one-time legacy copy, the development utility
+`scripts/copy-legacy-data.mjs` copies the archive and state into a separate desktop
+data directory, verifies MP4 hashes, preserves exact TikTok IDs, rebases upload
+paths, and disables every creator, Favorites, profile polling, Discord uploads,
+and the persisted watcher flag. It never changes the source executable/config
+or controls PM2. Do not run it while the desktop destination is open.
+
+Close the window to keep archiving. The tray menu opens the app, checks now,
+pauses/resumes, or quits after the active check. Login and targeted recovery wait
+for the current check so two workers cannot use the same browser/state concurrently.
+Fatal engine exits are isolated from the GUI and recovery is bounded; errors remain
+visible in Activity. Login cancellation closes its input so Chrome can shut down normally.
+
+The core discovery, provider downloads, resolution metadata, retries, and Discord
+logic remain in the original modules. Commented desktop-only hooks select data
+paths, wake/stop between cycles, cancel interactive login on EOF, and route fatal
+notifications to the GUI. The original command-line entry point remains available.
+
+Public-release signing and automatic updates still need release infrastructure.
+Saved TikTok cookies and webhook settings currently retain the engine's local JSON/YAML
+storage format; don't share those files. Export diagnostics omits configuration,
+cookies, and browser profiles and removes configured webhook secrets from log text.
+
+### Signed desktop updates
+
+The desktop follows Time Tracker's Tauri updater flow: check on startup, show an
+available version and release notes, and offer manual checking in Settings.
+Install is explicit. Todo notes are saved first; downloads are signature-verified,
+then the current worker finishes before the installer runs and restarts the app.
+Videos, cookies, notes, startup settings, and watcher preferences remain in app data.
+No PM2 executable or legacy configuration is involved.
+
+Desktop updates use the fixed `desktop-latest` GitHub release channel, independent
+of the command-line `latest` release. Before the first desktop release exists,
+Settings may show that the update check could not complete.
+
+For a signed local build:
+
+```powershell
+$env:TAURI_SIGNING_PRIVATE_KEY = Join-Path $env:USERPROFILE '.tauri\tiktok-archiver.key'
+$env:TAURI_SIGNING_PRIVATE_KEY_PASSWORD = ''
+npm run desktop:build
+```
+
+The private key is kept outside this repository. Back it up securely; future
+updates must use the same key. Only its public key is committed.
+`npm run desktop:build` also finds this local key automatically, or produces an
+unsigned review installer when no signing key is available.
+`scripts/configure-updater-signing.ps1` explicitly uploads that key to this repo's
+`TAURI_SIGNING_PRIVATE_KEY` GitHub secret without printing it. For password-protected
+keys, also configure `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`.
+
+Normal `2.0` pushes produce unsigned review installers. To publish an update,
+bump the versions in `src-tauri/tauri.conf.json`, `src-tauri/Cargo.toml`, root
+`Cargo.toml`, and `package.json` (refresh their lockfiles), then manually run
+**Publish signed desktop update** on branch `2.0`. It signs the installer and
+publishes `.sig` and `latest.json` assets using `tauri-apps/tauri-action`.
+Publishing does not deploy to PM2. Users on the same version see no update.
+
+## Original command-line archiver
 Minimal TikTok account watcher and downloader written in Rust (v2.0.0).
 It watches configured TikTok accounts, keeps a JSON state of seen videos, and downloads missing videos through an authenticated Chrome session while logging activity to level-specific log files under `state/`.
 
@@ -35,11 +158,15 @@ download_fav: false
 
 ### Discord uploads (optional, per creator)
 
-Uploads use Discord incoming webhooks. Each creator has an independent `enabled`
-flag, which defaults to `false` when omitted. Users without an entry never upload.
+Uploads use Discord incoming webhooks. In the desktop Discord page, click **Add
+destination**, paste the URL, and choose a creator or **My Favorites**. Only added
+destinations appear, and webhook URLs remain visible. Each source can have several
+destinations, each with its own `enabled` flag (off by default). Save Discord
+settings after adding, editing, enabling, or removing destinations.
 Create a webhook in the target channel and keep its URL in the ignored local
 `config.yaml`; treat the URL as a secret. Several users may share one webhook,
-or each user may post to a different channel.
+or one user may post to several channels. Older single-destination settings still
+load automatically; saving in the desktop writes destination lists.
 
 ```yaml
 accounts:
@@ -49,14 +176,16 @@ download_dir: downloads
 discord_max_upload_bytes: 10000000 # 10 MB cutoff
 discord_uploads:
   example_creator:
-    enabled: false # set true to upload future completed downloads
-    webhook_url: "https://discord.com/api/webhooks/WEBHOOK_ID/WEBHOOK_TOKEN"
+    - enabled: false # set true to upload future completed downloads
+      webhook_url: "https://discord.com/api/webhooks/WEBHOOK_ID/WEBHOOK_TOKEN"
+    - enabled: false
+      webhook_url: "https://discord.com/api/webhooks/SECOND_ID/SECOND_TOKEN"
   another_creator:
-    enabled: false
-    webhook_url: "https://discord.com/api/webhooks/OTHER_ID/OTHER_TOKEN"
+    - enabled: false
+      webhook_url: "https://discord.com/api/webhooks/OTHER_ID/OTHER_TOKEN"
   favorite:
-    enabled: false # independent of creator uploads; requires download_fav: true
-    webhook_url: "https://discord.com/api/webhooks/FAVORITES_ID/FAVORITES_TOKEN"
+    - enabled: false # independent of creator uploads; requires download_fav: true
+      webhook_url: "https://discord.com/api/webhooks/FAVORITES_ID/FAVORITES_TOKEN"
 ```
 
 Newly completed profile downloads and linked copies are routed by the video's
@@ -69,7 +198,9 @@ without affecting the local archive.
 Default/dev mode runs a separate upload worker. `state/discord_uploads.json`
 persists queued jobs, attempts, confirmed message IDs, skipped files, and failures; it does
 not store webhook tokens. Jobs resume after restart and pause when their creator
-is disabled. Targeted `retry` mode queues completed videos for the next watcher
+or destination is disabled. Removed destinations leave their pending jobs paused,
+and editing a URL never redirects a queued job to a different channel.
+Targeted `retry` mode queues completed videos for the next watcher
 run. Profile/Favorites copies sharing a webhook and thread upload only once;
 different destinations receive their own copy. Each video gets one upload attempt
 per destination. Network errors, server errors, rate limits, and other failures
@@ -118,6 +249,8 @@ Each poll cycle:
 Each completed file is written as a partial file, checked for a valid MP4 container, then moved into place. Failed downloads retain durable retry state and are paused after the configured failure threshold.
 
 Valid videos are saved regardless of resolution. Their actual width and height are persisted in `state/seen_videos.json`, so future quality comparisons can use any threshold without migrating stored quality labels.
+
+While the desktop watcher is running, videos with a shorter edge below 1080 pixels are eligible for provider checks every hour. Per-video check times survive restarts in `state/quality_checks.json`. Checks run after normal polling in bounded batches, so an overdue backlog may take several polls. Older files without dimensions are measured gradually. A verified higher-resolution MP4 replaces every local copy while preserving download dates and status. Failed or lower-resolution responses leave the current files intact. Upgrades never enqueue Discord uploads. The compact `state/archiver.log` records each replacement's video ID, old and new dimensions, and provider, plus a summary of each check batch.
 
 If every poll cycle fails 5 times in a row, the critical failure is first recorded durably and the Chrome processes using this archiver's `state/tiktok_profile` are terminated. The process then exits so PM2 can restart it. If another critical failure occurs before a successful poll, the app also shows a Windows critical-error message.
 

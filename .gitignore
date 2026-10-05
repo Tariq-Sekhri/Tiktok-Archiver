@@ -4,3 +4,15 @@ config.yaml
 /downloads
 /.idea
 local-logs/
+/node_modules
+/dist
+/src-tauri/target
+/src-tauri/gen
+/desktop-dev-data
+*.key
+*.key.pub
+/src-tauri/icons/*
+!/src-tauri/icons/32x32.png
+!/src-tauri/icons/128x128.png
+!/src-tauri/icons/128x128@2x.png
+!/src-tauri/icons/icon.ico

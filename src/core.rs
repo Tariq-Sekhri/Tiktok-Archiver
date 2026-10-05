@@ -46,6 +46,22 @@ fn is_browser_restart_error(detail: &str) -> bool {
 }
 
 pub async fn timeout(wait_secs: u16, level: LogLevel) {
+    // Desktop-only control: wake a scheduled check or finish a graceful stop.
+    // The browser/discovery/download paths and the legacy wait remain unchanged.
+    if let Some(root) = std::env::var_os("TTA_DESKTOP_CONTROL") {
+        let root = std::path::PathBuf::from(root);
+        for _ in 0..u32::from(wait_secs) * 2 {
+            if root.join("stop").exists() {
+                return;
+            }
+            if root.join("check-now").exists() {
+                let _ = std::fs::remove_file(root.join("check-now"));
+                return;
+            }
+            sleep(Duration::from_millis(500)).await;
+        }
+        return;
+    }
     if !io::stdout().is_terminal() || level == LogLevel::Dev {
         sleep(Duration::from_secs(wait_secs as u64)).await;
         return;
@@ -262,6 +278,18 @@ async fn main_loop(usernames: Vec<String>, config: Config) -> Result<(), Vec<Str
         );
     }
 
+    // Desktop quality upgrades finish after normal archive writes, avoiding
+    // competing snapshots or Discord enqueue. Blocking HTTP must run outside
+    // Tokio's async thread; await it before another poll can mutate the snapshot.
+    if std::env::var_os("TTA_DESKTOP_CONTROL").is_some() {
+        if let Err(error) =
+            tokio::task::spawn_blocking(move || crate::quality::check_due(&mut seen))
+                .await
+                .unwrap_or_else(|error| Err(error.into()))
+        {
+            Log::error(format!("quality checks: {error:#}"));
+        }
+    }
     Log::console("Done".to_string());
     Log::info(format!(
         "poll work finished: accounts={user_count} elapsed_ms={} errors={}",
@@ -282,6 +310,13 @@ async fn main_loop(usernames: Vec<String>, config: Config) -> Result<(), Vec<Str
 
 pub async fn default_loop() {
     loop {
+        // Finish the active cycle before yielding the browser to a GUI operation.
+        if std::env::var_os("TTA_DESKTOP_CONTROL")
+            .map(|root| std::path::PathBuf::from(root).join("stop").exists())
+            .unwrap_or(false)
+        {
+            return;
+        }
         if !polling_enabled() {
             timeout(1, LogLevel::Dev).await;
             continue;

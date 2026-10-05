@@ -3,6 +3,8 @@ use std::process::Command;
 const MAX_ALERT_CHARS: usize = 3500;
 
 pub fn alert_critical_failure(message: &str) {
+    // Desktop workers must keep the critical-failure popup too: Activity alone
+    // cannot replace the blocking acknowledgement before polling resumes.
     let body = truncate(message);
     #[cfg(windows)]
     windows_message_box(&body);
@@ -28,7 +30,7 @@ fn windows_message_box(body: &str) {
         "-NoProfile",
         "-Sta",
         "-WindowStyle",
-        "Normal",
+        "Hidden",
         "-Command",
         "Add-Type -AssemblyName System.Windows.Forms; [System.Windows.Forms.MessageBox]::Show($env:TTA_CRITICAL_MSG, $env:TTA_CRITICAL_TITLE, [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Error, [System.Windows.Forms.MessageBoxDefaultButton]::Button1, [System.Windows.Forms.MessageBoxOptions]::ServiceNotification)",
     ]);

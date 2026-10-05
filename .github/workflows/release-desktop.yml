@@ -1,0 +1,49 @@
+name: Publish signed desktop update
+
+# Publishing is explicit. Normal 2.0 pushes only build review artifacts.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: desktop-release
+  cancel-in-progress: false
+
+jobs:
+  windows:
+    if: github.ref == 'refs/heads/2.0'
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Require updater signing key
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+        shell: pwsh
+        run: |
+          if (!$env:TAURI_SIGNING_PRIVATE_KEY) { throw 'Configure TAURI_SIGNING_PRIVATE_KEY before publishing desktop updates.' }
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri -> target
+      - run: npm ci
+      - run: npm run test:migration
+      - run: npm run test:desktop
+      - name: Build, sign, and publish desktop channel
+        uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        with:
+          tagName: desktop-latest
+          releaseName: TikTok Archiver Desktop v__VERSION__
+          releaseBody: "Desktop update. Download the setup EXE to install manually. latest.json and .sig files support signed in-app updates."
+          releaseDraft: false
+          prerelease: false
+          args: --bundles nsis

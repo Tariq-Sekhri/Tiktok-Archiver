@@ -381,10 +381,17 @@ export default function App() {
   const waiting = data.worker_running && (!!nextRun ||
     (["watch", "dev"].includes(data.worker_mode) && !timing.startedAt && timing.completed));
   const elapsed = timing.startedAt ? Math.max(0, (now - new Date(timing.startedAt).getTime()) / 1000) : undefined;
+  const health = data.health;
+  const healthLabel = health.status === "attention" ? "Action required"
+    : health.status === "blocked" ? "Downloads blocked"
+    : health.status === "recovering" ? "Recovering browser"
+    : health.status === "degraded" ? "Check failed" : undefined;
   const runnerState = data.quitting
     ? "Exiting after current run"
     : data.stopping
       ? "Finishing current run"
+      : healthLabel
+        ? healthLabel
       : data.worker_running && !["watch", "dev"].includes(data.worker_mode)
         ? data.phase
       : data.paused
@@ -418,15 +425,15 @@ export default function App() {
             ))}
           </nav>
           <div className="sidebar-controls">
-            <div className="header-status" role="status">
+            <div className={`header-status${healthLabel ? " unhealthy" : ""}`} role="status">
               <strong>{runnerState}</strong>
-              {data.worker_running && !waiting && ["watch", "dev"].includes(data.worker_mode) && (
+              {data.worker_running && !waiting && !healthLabel && ["watch", "dev"].includes(data.worker_mode) && (
                 <span className="runner-schedule runner-timing">
                   <span aria-label="Current run duration">{elapsed === undefined ? "n/a" : runDuration(elapsed)}</span>
                   <span title="Estimated total duration based on previous completed runs">Est. total {timing.average === undefined ? "n/a" : runDuration(Math.round(timing.average))}</span>
                 </span>
               )}
-              {waiting && !data.paused && !data.stopping && !data.quitting && (
+              {waiting && health.status !== "attention" && !data.paused && !data.stopping && !data.quitting && (
                 <span className="runner-schedule runner-waiting">
                   <span aria-label="Time until next run">{Math.floor(remaining / 60)}:{String(remaining % 60).padStart(2, "0")}</span>
                   <time dateTime={timing.nextRunAt} title="Next run time">{nextRun ? nextRun.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" }) : "n/a"}</time>
@@ -494,8 +501,18 @@ export default function App() {
                 {notice}
               </div>
             )}
-            {data.last_error && (
-              <div className="alert warning">
+            {healthLabel ? (
+              <div className={`alert ${health.status === "recovering" ? "warning" : "error"} health-alert`} role="alert">
+                <div>
+                  <strong>{healthLabel}.</strong> {health.message}
+                  {!!health.consecutive_failures && <p>{health.consecutive_failures} consecutive failed check{health.consecutive_failures === 1 ? "" : "s"}
+                    {health.streak_started_at && <> · Since {new Date(health.streak_started_at).toLocaleString()}</>}
+                  </p>}
+                  {health.last_error && <details><summary>Error details</summary><pre>{health.last_error}</pre></details>}
+                </div>
+              </div>
+            ) : data.last_error && (
+              <div className="alert warning" role="alert">
                 <span>
                   <strong>The archiver needs a look.</strong> {data.last_error}
                 </span>

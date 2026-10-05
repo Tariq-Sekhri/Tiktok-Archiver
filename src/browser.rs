@@ -17,7 +17,7 @@ use std::{
     collections::HashSet,
     ffi::OsStr,
     fs,
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::Command,
     sync::{
         atomic::{AtomicU64, Ordering},
@@ -54,6 +54,16 @@ impl LoggedBrowser {
         url: &str,
     ) -> Result<Self> {
         let summary = launch_opts_summary(&opts);
+        // A crashed desktop worker can leave either browser profile locked.
+        // Sweep only this profile before launch; discovery may still be active.
+        let cleanup = || critical_recovery::kill_chrome_for_profile(Path::new(&profile));
+        let killed = cleanup().map_err(|error| {
+            crate::db::poll_health::browser_blocked(&format!("Chrome cleanup failed: {error:#}"));
+            error
+        })?;
+        if killed > 0 {
+            Log::info(format!("browser recovery: removed {killed} leftover Chrome process(es) for {reason}"));
+        }
         let browser = match Browser::new(opts.clone()) {
             Ok(browser) => browser,
             Err(e) => {
@@ -61,26 +71,22 @@ impl LoggedBrowser {
                 Log::info(format!(
                     "browser launch failed: reason={reason} headless={headless} profile={profile} url={url} ({summary}): {err_str}"
                 ));
-                if err_str.contains("no available ports between") {
-                    match critical_recovery::kill_archiver_chrome() {
-                        Ok(killed) => Log::info(format!(
-                            "port exhaustion on launch: killed {killed} stale Chrome process(es), retrying"
-                        )),
-                        Err(kill_err) => Log::error(format!(
-                            "port exhaustion on launch: failed to kill stale Chrome: {kill_err:#}"
-                        )),
+                // All startup failures get one cleanup/retry, including profile
+                // locks and debugging timeouts previously mislabeled as ports.
+                crate::db::poll_health::browser_recovering(&err_str);
+                let killed = cleanup().map_err(|error| {
+                    crate::db::poll_health::browser_blocked(&format!("Chrome cleanup failed: {error:#}"));
+                    error
+                })?;
+                Log::info(format!("browser recovery: removed {killed} Chrome process(es) for {reason}; retrying launch once"));
+                Browser::new(opts).map_err(|retry_e| {
+                    let detail = format!("browser launch failed after Chrome cleanup ({summary}): {retry_e:#}");
+                    crate::db::poll_health::browser_blocked(&detail);
+                    if let Err(error) = cleanup() {
+                        Log::error(format!("browser recovery cleanup failed: {error:#}"));
                     }
-                    std::thread::sleep(Duration::from_secs(1));
-                    Browser::new(opts).map_err(|retry_e| {
-                        anyhow!(
-                            "headless_chrome Browser::new failed after Chrome cleanup ({summary}): {retry_e:#}"
-                        )
-                    })?
-                } else {
-                    return Err(anyhow!(
-                        "headless_chrome Browser::new failed ({summary}): {err_str}"
-                    ));
-                }
+                    anyhow!(detail)
+                })?
             }
         };
         let pid = browser.get_process_id();
@@ -116,7 +122,9 @@ impl Drop for LoggedBrowser {
                 let mut cmd = Command::new("taskkill");
                 cmd.args(["/PID", &pid.to_string(), "/T", "/F"]);
                 cmd.creation_flags(0x08000000);
-                let _ = cmd.output();
+                if let Err(error) = cmd.output() {
+                    Log::error(format!("browser shutdown: failed to terminate Chrome tree {pid}: {error}"));
+                }
             }
         }
     }
@@ -1515,6 +1523,10 @@ fn build_launch_options(
     ));
     let mut builder = browser::LaunchOptionsBuilder::default();
     builder.headless(headless);
+    // Desktop workers launch many browser sessions. Chrome/Windows chooses a
+    // free ephemeral port and the library makes one bounded startup attempt,
+    // instead of spawning 11 processes against a locked profile (8000..9000).
+    builder.port(Some(0));
     builder.path(Some(chrome_path));
     builder.window_size(Some((1920, 1080)));
     builder.idle_browser_timeout(Duration::from_secs(3600));

@@ -306,7 +306,9 @@ Valid videos are saved regardless of resolution. Their actual width and height a
 
 While the desktop watcher is running, videos with a shorter edge below 1080 pixels are eligible for provider checks every hour. Per-video check times survive restarts in `state/quality_checks.json`. Checks run after normal polling in bounded batches, so an overdue backlog may take several polls. Older files without dimensions are measured gradually. A verified higher-resolution MP4 replaces every local copy while preserving download dates and status. Failed or lower-resolution responses leave the current files intact. Upgrades never enqueue Discord uploads. The compact `state/archiver.log` records each replacement's video ID, old and new dimensions, and provider, plus a summary of each check batch.
 
-If every poll cycle fails 5 times in a row, the critical failure is first recorded durably and the Chrome processes using this archiver's `state/tiktok_profile` are terminated. The process then exits so PM2 can restart it. If another critical failure occurs before a successful poll, the app also shows a Windows critical-error message.
+Chrome chooses an available debugging port automatically. Before launching a session, the archiver removes leftover Chrome processes using that exact archiver profile; discovery and provider profiles are recovered separately. A failed launch gets one cleanup/retry. Browser failures end the current cycle before other scans or quality upgrades, and cleanup verifies that the owned processes actually exited.
+
+Browser startup/connection failures and TikTok blocking errors show a critical Windows popup after two consecutive failed cycles; other poll errors escalate after five. Cleanup and popup acknowledgement do not reset the failure count. The desktop shows a persistent **Downloads blocked**, **Recovering browser**, **Check failed**, or **Action required** banner, including error details, through cooldowns and restarts. A successful poll clears the warning; a durably completed download also clears browser-specific failures. Each unresolved failure streak shows one acknowledgement popup.
 
 ### Running in the background (PM2)
 `ecosystem.config.cjs` is included for running the release binary under [PM2](https://pm2.keymetrics.io/):
@@ -316,27 +318,25 @@ cargo build --release
 pm2 start ecosystem.config.cjs
 ```
 
-PM2 stdout/stderr are written to `state/pm2-out.log` and `state/pm2-error.log`. Critical events are always recorded before a Windows message box is shown. Set `TTA_SILENT_CRIT_ALERT=1` to suppress the popup after the recovery retry.
+PM2 stdout/stderr are written to `state/pm2-out.log` and `state/pm2-error.log`. Critical events are always recorded before a Windows message box is shown.
 
 ### State files
 All persistent state lives under `state/` (project root when using `cargo run`, or beside the executable for release builds):
 
 - `saved_cookies.json`: TikTok cookies captured during login
 - `seen_videos.json`: per‑account (and `favorite`) lists of discovered videos and download status
-- `poll_health.json`: consecutive poll-failure tracking
+- `poll_health.json`: persisted failure count, recovery/blocked status, latest error, and alert state
 - `creator_checks.json`: desktop timestamps of successful creator checks
 - `quality_checks.json`: persisted per-video quality-check deadlines
-- `tiktok_profile/`: persistent Chrome user profile used for discovery and downloads
-- `info.log`: routine operational events
-- `error.log`: recoverable failures (poll, download, discovery)
-- `criticalfail.log`: unrecoverable failures that stop the process
-- `critical_recovery.json`: whether a Chrome-recovery attempt is awaiting a successful poll
-- `diagnostic.log`: detailed lifecycle, timing, browser, discovery, and download diagnostics; it is recorded in normal background operation too
+- `tiktok_profile/`: persistent Chrome profile used for signed-in discovery
+- `public_downloader_profile/`: separate Chrome profile used for provider downloads
+- `archiver.log` / `archiver.previous.log`: bounded operational, error, and critical logs
+- `diagnostic.log`: detailed diagnostics when running in dev or targeted-retry mode
 
-Logs append continuously and are never rotated automatically. Critical records are synced before exit; logging failures are sent to stderr so PM2 captures them instead of being silently discarded.
+Logs rotate at 64 KiB and retain one previous chunk. Critical records are synced before alerting or exit; logging failures are sent to stderr instead of being silently discarded.
 
 ### Troubleshooting
 - If you see messages about missing cookies or config, follow the printed instructions in the terminal and rerun `cargo run login` or fix `config.yaml`.
-- If a browser download fails, check `state/error.log`, run `cargo run dev` to watch the post load, and refresh the saved login with `cargo run login` if needed.
-- If polls keep failing, check `state/poll_health.json`, `state/error.log`, and `state/criticalfail.log` for the last error, fix the underlying issue, and restart.
+- If a browser download fails, check `state/archiver.log`, run `cargo run dev` to watch the post load, and refresh the saved login with `cargo run login` if needed.
+- If polls keep failing, inspect the in-app warning and `state/poll_health.json` / `state/archiver.log` for the last error.
 - For browser or login issues, try `cargo run dev` to watch what Chrome is doing, or `cargo run login` to refresh cookies.

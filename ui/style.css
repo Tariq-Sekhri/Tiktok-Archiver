@@ -299,6 +299,29 @@ main {
   font-variant-numeric: tabular-nums;
   color: var(--muted);
 }
+.header-status.unhealthy > strong {
+  color: #ff9b9b;
+}
+.health-alert > div {
+  min-width: 0;
+  width: 100%;
+}
+.health-alert p {
+  margin: 6px 0;
+}
+.health-alert details {
+  margin-top: 8px;
+}
+.health-alert summary {
+  cursor: pointer;
+}
+.health-alert pre {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  max-height: 180px;
+  overflow-y: auto;
+  font-size: 12px;
+}
 .runner-timing {
   display: flex;
   width: 100%;

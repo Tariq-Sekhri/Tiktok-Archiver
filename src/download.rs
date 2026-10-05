@@ -215,6 +215,12 @@ fn run_download_queue(
         }
 
         save_all(seen_vids).context("save database after browser download attempt")?;
+        // Clear the desktop's browser-blocked state only after durable progress.
+        if seen_vids[source_key][*video_index].download_status == Downloaded {
+            crate::db::poll_health::record_download_success();
+        }
+        // Release Chrome before the inter-video delay, not after it.
+        drop(downloader);
         if queue_index + 1 < queue.len() {
             Log::dev(format!(
                 "[browser-download] waiting {}s before the next video",

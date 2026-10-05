@@ -8,7 +8,7 @@ use crate::{
         config::{load_config, Config},
         logger::{Log, LogLevel},
         poll_health::{
-            handle_poll_cycle_errors, is_tiktok_slow_down_error, maybe_critical_fail_on_poll_error,
+            handle_poll_cycle_errors, is_browser_failure, is_tiktok_slow_down_error, maybe_critical_fail_on_poll_error,
         },
         tray_state::polling_enabled,
         video::{load_all, save_all, Video},
@@ -131,6 +131,7 @@ async fn main_loop(usernames: Vec<String>, config: Config) -> Result<(), Vec<Str
                 Log::error(detail.clone());
                 Log::console(format!("Favorites — failed: {e:#}"));
                 errors.push(detail.clone());
+                if is_browser_failure(&detail) { return Err(errors); }
                 if is_browser_restart_error(&detail) {
                     Log::console(
                         "TikTok login screen detected; restarting browser session".to_string(),
@@ -158,7 +159,10 @@ async fn main_loop(usernames: Vec<String>, config: Config) -> Result<(), Vec<Str
                 if let Err(e) = download_pending_for_source(&mut seen, "favorite") {
                     let detail = format!("favorites browser download failed: {e:#}");
                     Log::error(detail.clone());
-                    errors.push(detail);
+                    errors.push(detail.clone());
+                    // Desktop infrastructure failures must reach recovery and
+                    // critical escalation now, before other scans/HD upgrades.
+                    if is_browser_failure(&detail) { return Err(errors); }
                 }
             }
         } else {
@@ -182,6 +186,7 @@ async fn main_loop(usernames: Vec<String>, config: Config) -> Result<(), Vec<Str
                     Log::error(detail.clone());
                     Log::console(format!("@{username} — failed: {e:#}"));
                     errors.push(detail.clone());
+                    if is_browser_failure(&detail) { return Err(errors); }
                     if is_browser_restart_error(&detail) {
                         Log::console(
                             "TikTok login screen detected; restarting browser session".to_string(),
@@ -220,7 +225,8 @@ async fn main_loop(usernames: Vec<String>, config: Config) -> Result<(), Vec<Str
                     if let Err(e) = download_pending_for_source(&mut seen, username) {
                         let detail = format!("@{username} browser download failed: {e:#}");
                         Log::error(detail.clone());
-                        errors.push(detail);
+                        errors.push(detail.clone());
+                        if is_browser_failure(&detail) { return Err(errors); }
                     }
                 }
                 Log::dev(format!(
@@ -252,6 +258,7 @@ async fn main_loop(usernames: Vec<String>, config: Config) -> Result<(), Vec<Str
                     Log::error(detail.clone());
                     Log::console(format!("@{username} â€” profile open failed: {e:#}"));
                     errors.push(detail.clone());
+                    if is_browser_failure(&detail) { return Err(errors); }
                     if is_browser_restart_error(&detail) {
                         Log::console(
                             "TikTok login screen detected; restarting browser session".to_string(),
@@ -272,7 +279,8 @@ async fn main_loop(usernames: Vec<String>, config: Config) -> Result<(), Vec<Str
                 if let Err(e) = download_pending_for_source(&mut seen, &username) {
                     let detail = format!("@{username} pending browser download failed: {e:#}");
                     Log::error(detail.clone());
-                    errors.push(detail);
+                    errors.push(detail.clone());
+                    if is_browser_failure(&detail) { return Err(errors); }
                 }
                 timeout(20, Console).await;
             }

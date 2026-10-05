@@ -409,6 +409,10 @@ fn log_line(app: &AppHandle, line: String) {
         runtime.phase = "Up to date".into();
         runtime.last_success = Some(chrono::Local::now().to_rfc3339());
         runtime.failures = 0;
+        runtime.last_error = None;
+    }
+    if line.contains("browser recovery confirmed:") {
+        runtime.last_error = None;
     }
     if line.contains("poll cycle finished with") {
         runtime.phase = "Check finished with some errors".into();

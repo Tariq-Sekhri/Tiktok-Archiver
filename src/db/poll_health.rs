@@ -11,6 +11,7 @@ use crate::db::{atomic_write_text, critical_recovery, ensure_file, logger::Log, 
 // navigation, and filesystem failures should have room to recover on their own.
 const TIKTOK_BLOCKING_FAILURE_COUNT: u64 = 2;
 const OTHER_FAILURE_COUNT: u64 = 5;
+const BROWSER_FAILURE_COUNT: u64 = 2;
 
 #[derive(Debug, Serialize, Deserialize, Default)]
 struct PollHealth {
@@ -20,6 +21,41 @@ struct PollHealth {
     consecutive_failures: u64,
     #[serde(default)]
     last_error: Option<String>,
+    // Persist desktop health through cooldowns and app/worker restarts. A live
+    // process is not proof that pending downloads can make progress.
+    #[serde(default)]
+    status: String,
+    #[serde(default)]
+    message: Option<String>,
+    #[serde(default)]
+    alerted: bool,
+}
+
+impl PollHealth {
+    fn failure(&mut self, error: &str) -> bool {
+        self.streak_started_at.get_or_insert_with(Local::now);
+        self.consecutive_failures += 1;
+        self.last_error = Some(error.chars().take(2000).collect());
+        self.status = if is_browser_failure(error) {
+            "blocked"
+        } else {
+            "degraded"
+        }
+        .into();
+        self.message = Some(if is_browser_failure(error) {
+            "Downloads are blocked because Chrome could not start or stay connected. Automatic recovery will retry.".into()
+        } else {
+            "The last check failed. The archiver will retry; some pending videos may not have been reached.".into()
+        });
+        if self.consecutive_failures >= critical_failure_threshold(error) && !self.alerted {
+            self.alerted = true;
+            self.status = "attention".into();
+            self.message = Some("Repeated failures prevented a successful check. Dismiss the critical error popup to resume recovery.".into());
+            true
+        } else {
+            false
+        }
+    }
 }
 
 fn health_path() -> PathBuf {
@@ -44,26 +80,58 @@ fn save(state: &PollHealth) -> Result<()> {
 }
 
 pub fn record_poll_success() {
-    let _ = save(&PollHealth::default());
+    persist(&PollHealth::default());
     critical_recovery::record_poll_success();
 }
 
-pub fn reset_poll_failures() {
-    let _ = save(&PollHealth::default());
+pub fn record_download_success() {
+    let state = load();
+    // A long backlog may take hours to drain. A saved video proves browser
+    // recovery immediately; unrelated discovery failures remain visible.
+    if state.last_error.as_deref().is_some_and(is_browser_failure) {
+        record_poll_success();
+        Log::info("browser recovery confirmed: a pending video finished downloading".into());
+    }
+}
+
+pub fn browser_recovering(error: &str) {
+    let mut state = load();
+    state.status = "recovering".into();
+    state.message =
+        Some("Chrome failed to start. Cleaning up its browser processes and retrying once.".into());
+    state.last_error = Some(format!(
+        "browser launch failed: {}",
+        error.chars().take(1900).collect::<String>()
+    ));
+    state.streak_started_at.get_or_insert_with(Local::now);
+    persist(&state);
+}
+
+pub fn browser_blocked(error: &str) {
+    let mut state = load();
+    state.status = "blocked".into();
+    state.message = Some(
+        "Downloads are blocked because Chrome could not start after cleanup and retry.".into(),
+    );
+    state.last_error = Some(error.chars().take(2000).collect());
+    state.streak_started_at.get_or_insert_with(Local::now);
+    persist(&state);
+}
+
+fn persist(state: &PollHealth) {
+    if let Err(error) = save(state) {
+        Log::error(format!("Could not persist archiver health: {error:#}"));
+    }
 }
 
 fn record_poll_failure(error: &str) -> Option<String> {
     let mut state = load();
-    if state.streak_started_at.is_none() {
-        state.streak_started_at = Some(Local::now());
-    }
-    state.consecutive_failures += 1;
-    state.last_error = Some(error.chars().take(2000).collect());
+    let alert = state.failure(error);
     let count = state.consecutive_failures;
-    let _ = save(&state);
+    persist(&state);
 
     let critical_threshold = critical_failure_threshold(error);
-    if count < critical_threshold {
+    if !alert {
         return None;
     }
 
@@ -80,24 +148,37 @@ pub fn handle_poll_cycle_errors(errors: &[String]) {
     }
 
     let combined = errors.join("\n\n");
-    if is_port_exhaustion_error(&combined) {
+    if is_browser_failure(&combined) {
         match critical_recovery::kill_archiver_chrome() {
             Ok(killed) => {
                 Log::info(format!(
-                    "port exhaustion: killed {killed} stale Chrome process(es); failure streak reset"
+                    "browser recovery: removed {killed} leftover Chrome process(es); failure streak preserved"
                 ));
             }
             Err(e) => Log::error(format!(
-                "port exhaustion: failed to kill stale Chrome: {e:#}"
+                "browser recovery: failed to kill leftover Chrome: {e:#}"
             )),
         }
-        reset_poll_failures();
-        return;
     }
 
     if let Some(message) = record_poll_failure(&combined) {
-        Log::pause_for_user_attention(message);
-        reset_poll_failures();
+        let acknowledged = Log::pause_for_user_attention(message);
+        // Acknowledgement is not recovery. Keep the streak and warning until
+        // a genuinely successful poll, without repeating the same modal.
+        let mut state = load();
+        state.alerted = acknowledged;
+        state.status = if is_browser_failure(&combined) {
+            "blocked"
+        } else {
+            "degraded"
+        }
+        .into();
+        state.message = Some(if acknowledged {
+            "Critical error acknowledged. Recovery will retry; a successful check is still needed."
+        } else {
+            "The critical error popup could not open. Recovery will retry, and the next failed check will try the popup again."
+        }.into());
+        persist(&state);
     }
 }
 
@@ -105,12 +186,22 @@ pub fn is_port_exhaustion_error(error: &str) -> bool {
     error.contains("no available ports between")
 }
 
+pub fn is_browser_failure(error: &str) -> bool {
+    is_port_exhaustion_error(error)
+        || error.contains("browser launch failed")
+        || error.contains("launch public downloader browser")
+        || error.contains("Chrome cleanup failed")
+        || error.contains("underlying connection is closed")
+}
+
 pub fn is_tiktok_slow_down_error(error: &str) -> bool {
     is_tiktok_blocking_error(error)
 }
 
 fn critical_failure_threshold(error: &str) -> u64 {
-    if is_tiktok_blocking_error(error) {
+    if is_browser_failure(error) {
+        BROWSER_FAILURE_COUNT
+    } else if is_tiktok_blocking_error(error) {
         TIKTOK_BLOCKING_FAILURE_COUNT
     } else {
         OTHER_FAILURE_COUNT
@@ -133,7 +224,7 @@ pub fn maybe_critical_fail_on_poll_error(error: &str) {
 
 #[cfg(test)]
 mod tests {
-    use super::{critical_failure_threshold, OTHER_FAILURE_COUNT, TIKTOK_BLOCKING_FAILURE_COUNT};
+    use super::*;
 
     #[test]
     fn tiktok_blocking_errors_escalate_after_two_failures() {
@@ -150,8 +241,45 @@ mod tests {
     #[test]
     fn transient_errors_need_five_consecutive_failures() {
         assert_eq!(
-            critical_failure_threshold("browser launch failed: The event waited for never came"),
+            critical_failure_threshold("profile navigation timed out"),
             OTHER_FAILURE_COUNT
+        );
+    }
+
+    #[test]
+    fn repeated_port_failures_alert_even_after_cleanup_and_restart() {
+        let error = "There are no available ports between 8000 and 9000 for debugging";
+        let mut state = PollHealth::default();
+        assert!(!state.failure(error));
+        assert_eq!(state.status, "blocked");
+        // The persisted state must survive a worker restart and cleanup.
+        let mut restored: PollHealth =
+            serde_json::from_str(&serde_json::to_string(&state).unwrap()).unwrap();
+        assert!(restored.failure(error));
+        assert_eq!(restored.status, "attention");
+        assert_eq!(restored.consecutive_failures, 2);
+        assert!(
+            !restored.failure(error),
+            "one alert per unresolved failure streak"
+        );
+        assert_eq!(restored.status, "blocked");
+        let mut recovered = PollHealth::default();
+        assert!(!recovered.failure(error));
+        assert!(
+            recovered.failure(error),
+            "a new failure streak must alert again"
+        );
+    }
+
+    #[test]
+    fn browser_timeout_and_closed_connection_escalate_without_the_old_port_text() {
+        assert_eq!(
+            critical_failure_threshold("browser launch failed after Chrome cleanup: timeout"),
+            2
+        );
+        assert_eq!(
+            critical_failure_threshold("underlying connection is closed"),
+            2
         );
     }
 }

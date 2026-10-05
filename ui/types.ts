@@ -70,6 +70,12 @@ export interface Snapshot {
   paused: boolean;
   activity: Activity[];
   uploads: Record<string, unknown>;
-  health: Record<string, unknown>;
+  health: {
+    status?: "" | "recovering" | "blocked" | "degraded" | "attention";
+    message?: string;
+    last_error?: string;
+    consecutive_failures?: number;
+    streak_started_at?: string;
+  };
   creator_checks?: Record<string, string>;
 }

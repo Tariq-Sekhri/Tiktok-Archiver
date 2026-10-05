@@ -62,10 +62,13 @@ impl Log {
         process::exit(1);
     }
 
-    pub fn pause_for_user_attention(message: String) {
+    pub fn pause_for_user_attention(message: String) -> bool {
         Self::write_durable(message.clone(), LogLevel::CriticalFail);
-        alert_critical_failure(&message);
-        Self::info("Resuming polling after the critical alert was acknowledged.".to_string());
+        let acknowledged = alert_critical_failure(&message);
+        if acknowledged {
+            Self::info("Resuming polling after the critical alert was acknowledged.".to_string());
+        }
+        acknowledged
     }
 
     pub fn dev(message: String) {

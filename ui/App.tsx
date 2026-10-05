@@ -83,6 +83,37 @@ const runDuration = (seconds: number) => {
   const remainder = total % 60;
   return `${minutes ? `${minutes} min ` : ""}${remainder} ${remainder === 1 ? "second" : "seconds"}`;
 };
+// Gaps longer than this are idle time (cooldowns, pauses, app closed), not
+// one item's start-to-finish flow, so they are excluded from the average.
+const MAX_ITEM_GAP_SECONDS = 15 * 60;
+const RECENT_ITEM_SAMPLES = 50;
+function PendingStats({ videos, pending }: { videos: Video[]; pending: number }) {
+  const times = [...new Set(videos
+    .filter((v) => v.status === "downloaded" && v.downloaded_at)
+    .map((v) => `${v.id}|${v.downloaded_at}`))]
+    .map((key) => Date.parse(key.split("|")[1].replace(" ", "T")))
+    .filter(Number.isFinite)
+    .sort((a, b) => a - b);
+  const gaps: number[] = [];
+  for (let i = times.length - 1; i > 0 && gaps.length < RECENT_ITEM_SAMPLES; i--) {
+    const gap = (times[i] - times[i - 1]) / 1000;
+    if (gap > 0 && gap <= MAX_ITEM_GAP_SECONDS) gaps.push(gap);
+  }
+  const average = gaps.length ? gaps.reduce((sum, gap) => sum + gap, 0) / gaps.length : undefined;
+  const now = Date.now();
+  const lastHour = times.filter((time) => now - time <= 3600_000).length;
+  const last = times.at(-1);
+  const remaining = average === undefined ? undefined : average * pending;
+  const hours = remaining === undefined ? 0 : Math.floor(remaining / 3600);
+  const minutes = remaining === undefined ? 0 : Math.round((remaining % 3600) / 60);
+  return <dl className="pending-stats" aria-label="Pending download estimate">
+    <div><dt>Avg per item</dt><dd title={`Start-to-finish time per video (profile, provider download, Discord upload, pause), from the last ${gaps.length} completions`}>{average === undefined ? "n/a" : runDuration(average)}</dd></div>
+    <div><dt>Est. remaining</dt><dd>{remaining === undefined ? "n/a" : `${hours ? `${hours} h ` : ""}${minutes} min`}</dd></div>
+    <div><dt>Est. finish</dt><dd>{remaining === undefined ? "n/a" : new Date(now + remaining * 1000).toLocaleString([], { weekday: "short", hour: "numeric", minute: "2-digit" })}</dd></div>
+    <div><dt>Done last hour</dt><dd>{lastHour.toLocaleString()}</dd></div>
+    <div><dt>Last completed</dt><dd>{last === undefined ? "n/a" : new Date(last).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}</dd></div>
+  </dl>;
+}
 const DEFAULT_WAIT_MINUTES = 5;
 const creatorFrom = (value: string) =>
   value
@@ -929,6 +960,7 @@ function Library({
           </div>
         </div>
       </div>
+      {filter === "pending" && pendingCount > 0 && <PendingStats videos={data.videos} pending={pendingCount} />}
       {videos.length === 0 ? (
         <Empty
           title={

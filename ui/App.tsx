@@ -94,20 +94,27 @@ function PendingStats({ videos, pending }: { videos: Video[]; pending: number })
     .map((key) => Date.parse(key.split("|")[1].replace(" ", "T")))
     .filter(Number.isFinite)
     .sort((a, b) => a - b);
+  const now = Date.now();
   const gaps: number[] = [];
+  const recentGaps: number[] = [];
   for (let i = times.length - 1; i > 0 && gaps.length < RECENT_ITEM_SAMPLES; i--) {
     const gap = (times[i] - times[i - 1]) / 1000;
-    if (gap > 0 && gap <= MAX_ITEM_GAP_SECONDS) gaps.push(gap);
+    if (gap > 0 && gap <= MAX_ITEM_GAP_SECONDS) {
+      gaps.push(gap);
+      if (now - times[i - 1] <= 3600_000) recentGaps.push(gap);
+    }
   }
-  const average = gaps.length ? gaps.reduce((sum, gap) => sum + gap, 0) / gaps.length : undefined;
-  const now = Date.now();
+  // Prefer the last hour so a change in download speed shows up right away
+  // instead of being blended with slower history.
+  const samples = recentGaps.length >= 5 ? recentGaps : gaps;
+  const average = samples.length ? samples.reduce((sum, gap) => sum + gap, 0) / samples.length : undefined;
   const lastHour = times.filter((time) => now - time <= 3600_000).length;
   const last = times.at(-1);
   const remaining = average === undefined ? undefined : average * pending;
   const hours = remaining === undefined ? 0 : Math.floor(remaining / 3600);
   const minutes = remaining === undefined ? 0 : Math.round((remaining % 3600) / 60);
   return <dl className="pending-stats" aria-label="Pending download estimate">
-    <div><dt>Avg per item</dt><dd title={`Start-to-finish time per video (profile, provider download, Discord upload, pause), from the last ${gaps.length} completions`}>{average === undefined ? "n/a" : runDuration(average)}</dd></div>
+    <div><dt>Avg per item</dt><dd title={`Start-to-finish time per video (profile, provider download, Discord upload, pause), from the last ${samples.length} completions`}>{average === undefined ? "n/a" : runDuration(average)}</dd></div>
     <div><dt>Est. remaining</dt><dd>{remaining === undefined ? "n/a" : `${hours ? `${hours} h ` : ""}${minutes} min`}</dd></div>
     <div><dt>Est. finish</dt><dd>{remaining === undefined ? "n/a" : new Date(now + remaining * 1000).toLocaleString([], { weekday: "short", hour: "numeric", minute: "2-digit" })}</dd></div>
     <div><dt>Done last hour</dt><dd>{lastHour.toLocaleString()}</dd></div>

@@ -14,6 +14,16 @@ use std::time::{Duration, Instant};
 const BETWEEN_VIDEO_DELAY: Duration = Duration::from_secs(12);
 const MIN_VIDEO_BYTES: u64 = 1024;
 const PROVIDER_DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(75);
+// TTSave spends ~20s server-side before sending each MP4. Measured on
+// 2026-10-05: 1 request ≈ 22s/video, 3 concurrent ≈ 12s/video, 6 concurrent
+// ≈ 15s/video (its workers saturate). Three keeps the win without hammering it.
+const TTSAVE_HTTP_WORKERS: usize = 3;
+const TTSAVE_HTTP_TIMEOUT: Duration = Duration::from_secs(150);
+const TTSAVE_AJAX: &str = "https://ttsave.net/wp-admin/admin-ajax.php";
+// TTSave answered but refused this video. The browser flow asks the same
+// endpoint, so replaying it in Chrome only burns ~75s per broken video.
+const TTSAVE_REJECTED: &str = "TTSave rejected the video";
+const HTTP_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36";
 
 #[derive(Clone, Copy, Debug)]
 enum DownloadProvider {
@@ -131,6 +141,14 @@ fn run_download_queue(
     // Keep this browser separate from the signed-in TikTok session. TikTok is
     // used for discovery only; public providers receive the exact post URL.
     Log::console(format!("{} video(s) to download from {label}", queue.len()));
+    // Fast path: fetch TTSave MP4s over plain HTTP, several at once, without
+    // Chrome. Anything it cannot finish falls through to the unchanged browser
+    // flow below, which still owns retry/failure accounting.
+    let queue = if providers.iter().any(|p| matches!(p, DownloadProvider::TTSave)) {
+        download_queue_over_http(seen_vids, queue)?
+    } else {
+        queue
+    };
     for (queue_index, (source_key, video_index)) in queue.iter().enumerate() {
         let started = Instant::now();
         let snapshot = seen_vids
@@ -138,6 +156,10 @@ fn run_download_queue(
             .and_then(|videos| videos.get(*video_index))
             .cloned()
             .ok_or_else(|| anyhow!("queued video disappeared from {source_key}"))?;
+        // A hard-linked copy of a video finished on the fast path is done.
+        if snapshot.download_status == Downloaded {
+            continue;
+        }
         Log::dev(format!(
             "[browser-download] {}/{}: video {} (@{}) starting",
             queue_index + 1,
@@ -152,33 +174,7 @@ fn run_download_queue(
         let downloader = launch_public_downloader("https://ttsave.net", true)
             .context("launch public downloader browser")?;
         match download_video_from_browser(&downloader, &snapshot, &providers) {
-            Ok(()) => {
-                let entry =
-                    &mut seen_vids.get_mut(source_key).expect("source key exists")[*video_index];
-                entry.download_status = Downloaded;
-                entry.source_available = true;
-                entry.browser_download_attempted = true;
-                entry.download_date = Some(chrono::Local::now().naive_local());
-                record_resolution(entry);
-                crate::discord::enqueue_download(entry);
-                propagate_hardlinks_for_id(seen_vids, snapshot.id)?;
-                let tray_source = if source_key == "favorite" {
-                    "fav"
-                } else {
-                    &snapshot.username
-                };
-                if let Err(error) = tray_state::record_download(tray_source) {
-                    Log::error(format!(
-                        "Video {} downloaded, but tray notification state could not be saved: {error:#}",
-                        snapshot.id
-                    ));
-                }
-                Log::info(format!(
-                    "Video {} downloaded from configured public provider ({}ms)",
-                    snapshot.id,
-                    started.elapsed().as_millis()
-                ));
-            }
+            Ok(()) => record_downloaded(seen_vids, source_key, *video_index, &snapshot, started)?,
             Err(error) => {
                 let (failures, is_pending) = if is_missing_profile_card_error(&error) {
                     let entry = &mut seen_vids.get_mut(source_key).expect("source key exists")
@@ -230,6 +226,246 @@ fn run_download_queue(
         }
     }
     Ok(())
+}
+
+fn record_downloaded(
+    seen_vids: &mut HashMap<String, Vec<Video>>,
+    source_key: &str,
+    video_index: usize,
+    snapshot: &Video,
+    started: Instant,
+) -> Result<()> {
+    let entry = &mut seen_vids.get_mut(source_key).expect("source key exists")[video_index];
+    entry.download_status = Downloaded;
+    entry.source_available = true;
+    entry.browser_download_attempted = true;
+    entry.download_date = Some(chrono::Local::now().naive_local());
+    record_resolution(entry);
+    crate::discord::enqueue_download(entry);
+    propagate_hardlinks_for_id(seen_vids, snapshot.id)?;
+    let tray_source = if source_key == "favorite" {
+        "fav"
+    } else {
+        &snapshot.username
+    };
+    if let Err(error) = tray_state::record_download(tray_source) {
+        Log::error(format!(
+            "Video {} downloaded, but tray notification state could not be saved: {error:#}",
+            snapshot.id
+        ));
+    }
+    Log::info(format!(
+        "Video {} downloaded from configured public provider ({}ms)",
+        snapshot.id,
+        started.elapsed().as_millis()
+    ));
+    Ok(())
+}
+
+/// Downloads every queued video it can over direct HTTP with a small worker
+/// pool. Workers only touch the network and their own temp files; this thread
+/// applies each result to the database as it arrives, so state handling and
+/// crash-safety match the browser loop. Returns the items still to download.
+fn download_queue_over_http(
+    seen_vids: &mut HashMap<String, Vec<Video>>,
+    queue: Vec<(String, usize)>,
+) -> Result<Vec<(String, usize)>> {
+    let mut jobs = Vec::new();
+    let mut leftover = Vec::new();
+    let mut ids = std::collections::HashSet::new();
+    for (source_key, index) in queue {
+        let video = seen_vids
+            .get(&source_key)
+            .and_then(|videos| videos.get(index))
+            .cloned()
+            .ok_or_else(|| anyhow!("queued video disappeared from {source_key}"))?;
+        let target = video.file_path()?;
+        // Existing files/links and duplicate IDs stay on the browser loop,
+        // which links them without a network request.
+        if target.is_file() || existing_video_path(&video)?.is_some() || !ids.insert(video.id) {
+            leftover.push((source_key, index));
+        } else {
+            jobs.push((source_key, index, video, target));
+        }
+    }
+    if jobs.is_empty() {
+        return Ok(leftover);
+    }
+    Log::dev(format!(
+        "[ttsave-http] downloading {} video(s) with {TTSAVE_HTTP_WORKERS} workers",
+        jobs.len()
+    ));
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::scope(|scope| -> Result<()> {
+        for _ in 0..TTSAVE_HTTP_WORKERS.min(jobs.len()) {
+            let sender = sender.clone();
+            let (jobs, next) = (&jobs, &next);
+            scope.spawn(move || {
+                let client = match ttsave_http_client() {
+                    Ok(client) => Some(client),
+                    Err(error) => {
+                        Log::error(format!("[ttsave-http] client setup failed: {error:#}"));
+                        None
+                    }
+                };
+                loop {
+                    let job = next.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    let Some((_, _, video, target)) = jobs.get(job) else {
+                        break;
+                    };
+                    let started = Instant::now();
+                    let result = match &client {
+                        Some(client) => download_video_from_ttsave_http(client, &video.url, video.id, target),
+                        None => Err(anyhow!("TTSave HTTP client unavailable")),
+                    };
+                    if sender.send((job, started, result)).is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+        drop(sender);
+        for (job, started, result) in receiver {
+            let (source_key, index, snapshot, _) = &jobs[job];
+            match result {
+                Ok(bytes) => {
+                    Log::info(format!(
+                        "Video {} downloaded through TTSave direct ({bytes} bytes)",
+                        snapshot.id
+                    ));
+                    record_downloaded(seen_vids, source_key, *index, snapshot, started)?;
+                    save_all(seen_vids).context("save database after direct download")?;
+                    crate::db::poll_health::record_download_success();
+                }
+                Err(error) if error.chain().any(|cause| cause.to_string().starts_with(TTSAVE_REJECTED)) => {
+                    // Same retry accounting as a failed browser attempt.
+                    let entry = &mut seen_vids.get_mut(source_key).expect("source key exists")[*index];
+                    let failures = entry.download_failed(&error);
+                    Log::error(format!(
+                        "browser download {} failed (attempt {failures}/{}): {error:#}",
+                        snapshot.id,
+                        crate::db::video::MAX_DOWNLOAD_FAILURES
+                    ));
+                    save_all(seen_vids).context("save database after direct download failure")?;
+                }
+                Err(error) => {
+                    // Not counted as a failure: the browser flow gets its turn.
+                    Log::error(format!(
+                        "[ttsave-http] video {} failed, falling back to browser: {error:#}",
+                        snapshot.id
+                    ));
+                    leftover.push((source_key.clone(), *index));
+                }
+            }
+        }
+        Ok(())
+    })?;
+    Ok(leftover)
+}
+
+fn ttsave_http_client() -> Result<reqwest::blocking::Client> {
+    reqwest::blocking::Client::builder()
+        .cookie_store(true)
+        .user_agent(HTTP_USER_AGENT)
+        .timeout(TTSAVE_HTTP_TIMEOUT)
+        .build()
+        .context("build TTSave HTTP client")
+}
+
+/// The same requests TTSave's own page makes: read its nonce, `tktdl_fetch`
+/// the post for a token, then GET `tktdl_download_mp4`, which streams the MP4.
+fn download_video_from_ttsave_http(
+    client: &reqwest::blocking::Client,
+    video_url: &str,
+    video_id: i64,
+    target: &Path,
+) -> Result<u64> {
+    let page = client
+        .get("https://ttsave.net/")
+        .send()?
+        .error_for_status()?
+        .text()?;
+    let nonce = regex::Regex::new(r#"tktdl_ajax\s*=\s*\{[^}]*"nonce":"([^"]+)""#)
+        .unwrap()
+        .captures(&page)
+        .map(|captures| captures[1].to_string())
+        .ok_or_else(|| anyhow!("TTSave page has no request nonce"))?;
+    let form = reqwest::blocking::multipart::Form::new()
+        .text("action", "tktdl_fetch")
+        .text("nonce", nonce.clone())
+        .text("url", video_url.to_string());
+    let fetched: serde_json::Value = client
+        .post(TTSAVE_AJAX)
+        .header("Origin", "https://ttsave.net")
+        .header("Referer", "https://ttsave.net/")
+        .multipart(form)
+        .send()?
+        .error_for_status()?
+        .json()
+        .context("TTSave lookup returned invalid JSON")?;
+    let data = &fetched["data"];
+    if fetched["success"] != true {
+        return Err(anyhow!("{TTSAVE_REJECTED}: lookup failed: {}", data));
+    }
+    if data["type"] != "video" {
+        return Err(anyhow!("TTSave lookup returned type {}, not a video", data["type"]));
+    }
+    let token = data["token"]
+        .as_str()
+        .ok_or_else(|| anyhow!("TTSave lookup returned no download token"))?;
+    let nonce = data["nonce"].as_str().unwrap_or(&nonce);
+    let download_url = reqwest::Url::parse_with_params(
+        TTSAVE_AJAX,
+        &[
+            ("nonce", nonce),
+            ("token", token),
+            ("tiktok_url", video_url),
+            ("action", "tktdl_download_mp4"),
+        ],
+    )?;
+    let mut response = client
+        .get(download_url)
+        .header("Referer", "https://ttsave.net/")
+        .send()?
+        .error_for_status()
+        .context(TTSAVE_REJECTED)?;
+    let content_type = response
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("")
+        .to_string();
+    if !content_type.starts_with("video/") {
+        return Err(anyhow!("TTSave download returned {content_type}, not a video"));
+    }
+    let download_dir = crate::db::state_dir().join("provider_downloads").join("ttsave-http");
+    fs::create_dir_all(&download_dir).context("create TTSave HTTP download directory")?;
+    let partial = download_dir.join(format!(
+        "{video_id}-{}.mp4.part",
+        chrono::Local::now().timestamp_millis()
+    ));
+    let written = (|| -> Result<u64> {
+        let mut file = fs::File::create(&partial)?;
+        let bytes = response.copy_to(&mut file)?;
+        file.sync_all()?;
+        drop(file);
+        validate_mp4(&partial, bytes)?;
+        let (width, height) = mp4_dimensions(&partial)?
+            .ok_or_else(|| anyhow!("TTSave MP4 has no readable video dimensions"))?;
+        if let Some(parent) = target.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::rename(&partial, target).context("publish completed TTSave MP4")?;
+        Log::info(format!(
+            "[ttsave-http] video {video_id}: archived {width}x{height}, {bytes} bytes"
+        ));
+        Ok(bytes)
+    })();
+    if written.is_err() {
+        let _ = fs::remove_file(&partial);
+    }
+    written
 }
 
 fn is_missing_profile_card_error(error: &anyhow::Error) -> bool {
@@ -582,5 +818,18 @@ mod tests {
         let header = [0, 0, 0, 24, b'f', b't', b'y', b'p', b'i', b's', b'o', b'm'];
         assert!(looks_like_mp4(&header));
         assert!(!looks_like_mp4(b"<!doctype html>"));
+    }
+
+    #[test]
+    #[ignore = "downloads one live video from TTSave into a temp directory"]
+    fn ttsave_http_downloads_a_valid_mp4() {
+        let url = std::env::var("TTA_TEST_TIKTOK_URL").expect("set TTA_TEST_TIKTOK_URL");
+        let target = std::env::temp_dir().join(format!("tta-ttsave-http-{}.mp4", std::process::id()));
+        let client = ttsave_http_client().unwrap();
+        let started = Instant::now();
+        let bytes = download_video_from_ttsave_http(&client, &url, 1, &target).unwrap();
+        eprintln!("{bytes} bytes in {:?}", started.elapsed());
+        assert!(mp4_dimensions(&target).unwrap().is_some());
+        fs::remove_file(target).unwrap();
     }
 }

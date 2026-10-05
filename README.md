@@ -1,7 +1,10 @@
 # TikTok Archiver desktop 2.0
 
-The `2.0` branch adds a Tauri desktop app around the existing Rust archiver.
-The desktop does not replace, deploy to, or restart an existing PM2 installation.
+Version **2.0.0** is a Windows Tauri desktop app around the existing Rust archiver,
+with a React interface, tray controls, Windows startup, and signed update support.
+Desktop development is on `main`; the original command-line archiver remains available.
+Installing the desktop replaces the installed desktop executable while preserving
+its app data. It does not deploy to or restart a legacy PM2 installation.
 
 ### Desktop development
 
@@ -32,19 +35,34 @@ kept out of the browser, and reuses native command validation and persistence.
 - Setup: connect TikTok in Chrome, save the session with a button, select a folder,
   add creators, enable Favorites, and choose whether to start with Windows.
   Setup can be closed and reopened without signing in.
-- Library: browse and filter discovered videos, play local MP4s, open them in the
-  system video player, reveal files, and retry missing or failed downloads.
+- Library: browse all videos, Favorites, pending, failed, and missing downloads;
+  search and sort by date or creator name in either direction. Cards show resolution,
+  duration when available, and download status. Play local MP4s in the built-in
+  player, open the exact video in TMS, reveal files, or retry downloads. Paste a
+  full TikTok video link to download a new video, or an archived ID to retry it.
+  Page, search, filters, and sort order survive a browser reload through the URL.
 - Creators: add usernames or profile links, pause/remove creators, and control
-  profile polling and Favorites. Saved files remain when a creator is removed.
-- Activity: live engine output, status, check now, pause/resume, and graceful stop.
-- Discord: per-creator and Favorites webhooks, upload size, and persisted history.
-  The existing opt-in and one-attempt upload behavior is unchanged.
+  profile polling and Favorites. Normal checks every run and uses bright green;
+  custom schedules use a softer green and check only when due. Create, edit, and
+  remove named schedules; removing one returns its creators to Normal. Failed
+  profile checks remain due for the next run. Saved files remain when a creator
+  is removed, and the quality-upgrade queue prioritizes actively tracked creators.
+- Runner: sidebar controls show current run duration, a historical total estimate,
+  last run duration, and the actual next-run countdown. Run now, pause/resume,
+  or exit gracefully after the active check; detailed activity is in Advanced.
+- Discord: multiple named destinations per creator or Favorites, source and
+  destination switches, upload size, and persisted history. A source switch
+  remembers each destination's setting. Changes autosave; the existing opt-in
+  and one-attempt upload behavior is unchanged.
 - Todo: a freeform scratchpad like Time Tracker's Notes screen. The current
   `todo.md` is copied into `todo-notes.txt` once when desktop notes are first opened.
   Notes autosave, flush before quitting, and keep the previous save on disk.
   There is no import feature; subsequent edits only affect the app's notes.
 - Settings: reconnect/sign out, download folder, Windows startup, close-to-tray,
-  visible-browser troubleshooting, and signed in-app updates.
+  visible-browser troubleshooting, optional download-completion notifications,
+  and a configurable wait between runs (1–60 minutes, default 5). Changes autosave
+  and the wait setting applies to the next cooldown, including edits during a run.
+  The sidebar version and refresh button provide signed in-app update checks.
 - Advanced: validated YAML editing, provider selection/order, detailed logs,
   sanitized diagnostic export, exact-video retry, and Favorites cache recovery.
 
@@ -80,7 +98,8 @@ logic remain in the original modules. Commented desktop-only hooks select data
 paths, wake/stop between cycles, cancel interactive login on EOF, and route fatal
 notifications to the GUI. The original command-line entry point remains available.
 
-Public-release signing and automatic updates still need release infrastructure.
+Signed update publishing uses the manual GitHub release workflow described below;
+committing or installing a local build does not publish an update.
 Saved TikTok cookies and webhook settings currently retain the engine's local JSON/YAML
 storage format; don't share those files. Export diagnostics omits configuration,
 cookies, and browser profiles and removes configured webhook secrets from log text.
@@ -88,7 +107,8 @@ cookies, and browser profiles and removes configured webhook secrets from log te
 ### Signed desktop updates
 
 The desktop follows Time Tracker's Tauri updater flow: check on startup, show an
-available version and release notes, and offer manual checking in Settings.
+available version and release notes, and offer manual checking beside the sidebar
+version. Checking opens a status popover; installation shows download progress.
 Install is explicit. Todo notes are saved first; downloads are signature-verified,
 then the current worker finishes before the installer runs and restarts the app.
 Videos, cookies, notes, startup settings, and watcher preferences remain in app data.
@@ -96,7 +116,7 @@ No PM2 executable or legacy configuration is involved.
 
 Desktop updates use the fixed `desktop-latest` GitHub release channel, independent
 of the command-line `latest` release. Before the first desktop release exists,
-Settings may show that the update check could not complete.
+The update popover may show that the update check could not complete.
 
 For a signed local build:
 
@@ -114,7 +134,8 @@ unsigned review installer when no signing key is available.
 `TAURI_SIGNING_PRIVATE_KEY` GitHub secret without printing it. For password-protected
 keys, also configure `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`.
 
-Normal `2.0` pushes produce unsigned review installers. To publish an update,
+The existing review-build workflow runs on `2.0` pushes or manual dispatch; a
+normal `main` push does not publish an installer. To publish a newer update,
 bump the versions in `src-tauri/tauri.conf.json`, `src-tauri/Cargo.toml`, root
 `Cargo.toml`, and `package.json` (refresh their lockfiles), then manually run
 **Publish signed desktop update** on branch `2.0`. It signs the installer and
@@ -161,8 +182,8 @@ download_fav: false
 Uploads use Discord incoming webhooks. In the desktop Discord page, click **Add
 destination**, paste the URL, and choose a creator or **My Favorites**. Only added
 destinations appear, and webhook URLs remain visible. Each source can have several
-destinations, each with its own `enabled` flag (off by default). Save Discord
-settings after adding, editing, enabling, or removing destinations.
+destinations, each with its own `enabled` flag (off by default). Desktop Discord
+settings autosave after adding, editing, enabling, or removing destinations.
 Create a webhook in the target channel and keep its URL in the ignored local
 `config.yaml`; treat the URL as a secret. Several users may share one webhook,
 or one user may post to several channels. Older single-destination settings still
@@ -244,7 +265,8 @@ Each poll cycle:
 - Visits each tracked account’s profile, scrolls until no new video IDs appear, then downloads that profile's pending videos through the same signed-in browser session
 - Appends newly discovered videos into `state/seen_videos.json`
 - Downloads to `<download_dir>/<username>/<video_id>.mp4` (or `<download_dir>/favs/` for favorites), one video at a time with a delay between videos
-- Waits 5 minutes, then repeats
+- Waits 5 minutes in the command-line archiver, or the configured 1–60 minutes
+  in the desktop, then repeats. Desktop custom schedules skip creators until due.
 
 Each completed file is written as a partial file, checked for a valid MP4 container, then moved into place. Failed downloads retain durable retry state and are paused after the configured failure threshold.
 
@@ -270,6 +292,8 @@ All persistent state lives under `state/` (project root when using `cargo run`, 
 - `saved_cookies.json`: TikTok cookies captured during login
 - `seen_videos.json`: per‑account (and `favorite`) lists of discovered videos and download status
 - `poll_health.json`: consecutive poll-failure tracking
+- `creator_checks.json`: desktop timestamps of successful creator checks
+- `quality_checks.json`: persisted per-video quality-check deadlines
 - `tiktok_profile/`: persistent Chrome user profile used for discovery and downloads
 - `info.log`: routine operational events
 - `error.log`: recoverable failures (poll, download, discovery)

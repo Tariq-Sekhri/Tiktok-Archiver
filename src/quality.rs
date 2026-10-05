@@ -1,7 +1,7 @@
 //! Hourly resolution upgrades, separate from new downloads and Discord routing.
 use crate::db::{
     atomic_write_text,
-    config::load_config,
+    config::{is_tracked, load_config},
     logger::Log,
     state_dir,
     video::{mp4_dimensions, save_all, DownloadStatus, Video, VideoResolution},
@@ -13,7 +13,7 @@ use reqwest::blocking::{Client, Response};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, HashSet},
     fs, io,
     path::{Path, PathBuf},
     time::{Duration, Instant},
@@ -75,6 +75,18 @@ fn check(seen: &mut HashMap<String, Vec<Video>>, selected: Option<&[i64]>) -> Re
     };
     let now = Local::now().timestamp();
     let cfg = load_config()?;
+    let tracked_accounts: HashSet<String> = cfg
+        .accounts
+        .iter()
+        .filter(|account| is_tracked(account))
+        .map(|account| {
+            account
+                .strip_suffix(":false")
+                .unwrap_or(account)
+                .trim()
+                .to_ascii_lowercase()
+        })
+        .collect();
     // Older archive records did not retain dimensions. Fill those gradually
     // from local MP4 metadata so they can enter the same hourly upgrade schedule.
     let unknown: Vec<_> = seen
@@ -141,8 +153,11 @@ fn check(seen: &mut HashMap<String, Vec<Video>>, selected: Option<&[i64]>) -> Re
             )
         })
         .collect();
+    // Desktop passes are time-bounded and include imported archive records;
+    // prioritize creators the user still tracks before spending a pass on others.
     due.sort_by_key(|video| {
         (
+            !tracked_accounts.contains(&video.username.trim().to_ascii_lowercase()),
             due_at(video, checks.get(&video.id.to_string())),
             std::cmp::Reverse(video.id),
         )

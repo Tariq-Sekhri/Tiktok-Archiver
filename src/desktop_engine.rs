@@ -36,7 +36,7 @@ pub fn run_worker(args: &[String]) -> anyhow::Result<()> {
         anyhow::ensure!(!values.is_empty(), "Choose at least one video ID");
         Ok(values)
     };
-    let _ = DEV_MODE.set(mode == "dev" || mode == "retry");
+    let _ = DEV_MODE.set(mode == "dev" || mode == "retry" || mode == "download-link");
     // A manual quality-only operation never starts the Discord worker. Keep
     // blocking provider requests outside the async runtime as in scheduled checks.
     if mode == "quality-check" {
@@ -48,6 +48,11 @@ pub fn run_worker(args: &[String]) -> anyhow::Result<()> {
             "login" => discover::login().await,
             "retry" => core::retry_videos(&ids()?),
             "recheck-favorites" => discover::reset_favorite_cache(&ids()?).map(|_| ()),
+            // Library single-video downloader: args are <username> <video id>.
+            "download-link" => match args {
+                [_, username, id] => core::download_link(username, id.parse()?),
+                _ => anyhow::bail!("Choose one TikTok video link"),
+            },
             "watch" | "dev" => {
                 let cookies = browser::load_cookie_params()?;
                 anyhow::ensure!(

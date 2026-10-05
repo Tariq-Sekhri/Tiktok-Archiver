@@ -9,6 +9,8 @@ local-logs/
 /src-tauri/target
 /src-tauri/gen
 /desktop-dev-data
+/.codex-tmp
+/.vite
 *.key
 *.key.pub
 /src-tauri/icons/*

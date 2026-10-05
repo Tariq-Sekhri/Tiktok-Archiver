@@ -12,7 +12,11 @@ export async function invoke<T>(command: string, args: Record<string, unknown> =
     method: "POST", headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ command, args }),
   });
-  const result = await response.json();
+  // An empty or non-JSON body means the preview middleware isn't loaded, e.g. a
+  // stale Vite server that didn't pick up a config change.
+  const result = await response.json().catch(() => {
+    throw new Error(`Browser preview bridge unavailable (HTTP ${response.status}). Restart npm run dev:browser.`);
+  });
   if (!response.ok) throw new Error(result.error || "Browser preview request failed");
   return result as T;
 }

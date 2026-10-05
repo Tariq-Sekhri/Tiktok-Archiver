@@ -3,6 +3,7 @@ export interface Config {
   download_dir: string;
   download_fav: boolean;
   poll_accounts: boolean;
+  poll_interval_minutes?: number;
   download_providers: string[];
   discord_max_upload_bytes: number;
   discord_source_enabled?: Record<string, boolean>;
@@ -10,12 +11,20 @@ export interface Config {
     string,
     { enabled: boolean; webhook_url: string; nickname?: string }[]
   >;
+  tracking_schedules?: TrackingSchedule[];
+  creator_schedules?: Record<string, string>;
+}
+export interface TrackingSchedule {
+  id: string;
+  name: string;
+  interval_minutes: number;
 }
 export interface Preferences {
   setup_complete: boolean;
   watcher_enabled: boolean;
   close_to_tray: boolean;
   visible_browser: boolean;
+  download_notifications: boolean;
 }
 export interface Video {
   id: string;
@@ -25,6 +34,7 @@ export interface Video {
   url: string;
   status: "downloaded" | "pending" | "failed" | "missing";
   resolution?: { width: number; height: number };
+  duration?: number;
   downloaded_at?: string;
   path: string;
   bytes: number;
@@ -49,6 +59,11 @@ export interface Snapshot {
   pending_mode?: string;
   stopping: boolean;
   phase: string;
+  next_run_at?: string;
+  run_started_at?: string;
+  avg_run_seconds?: number;
+  last_run_seconds?: number;
+  quitting?: boolean;
   login_ready: boolean;
   last_success?: string;
   last_error?: string;
@@ -56,4 +71,5 @@ export interface Snapshot {
   activity: Activity[];
   uploads: Record<string, unknown>;
   health: Record<string, unknown>;
+  creator_checks?: Record<string, string>;
 }

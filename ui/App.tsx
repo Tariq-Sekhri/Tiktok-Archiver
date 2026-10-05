@@ -5,15 +5,19 @@ import {
   useState,
   type ReactNode,
 } from "react";
-import { invoke, convertFileSrc, isAppAvailable, listen, getVersion, open, confirm } from "./runtime";
+import { invoke, convertFileSrc, isAppAvailable, isBrowserPreview, listen, getVersion, open, confirm } from "./runtime";
 import {
   Archive,
+  ArrowDown,
   ArrowDownToLine,
   ArrowLeft,
   ArrowRight,
+  ArrowUp,
   Check,
+  ChevronDown,
   ChevronRight,
   CircleHelp,
+  Clock,
   Download,
   ExternalLink,
   FileText,
@@ -23,34 +27,41 @@ import {
   LoaderCircle,
   MessageCircle,
   MoreHorizontal,
+  Pencil,
   Pause,
   Play,
+  Lock,
   Plus,
+  Power,
   RefreshCw,
   Search,
   Settings2,
   ShieldCheck,
   SlidersHorizontal,
-  Terminal,
   Trash2,
   Users,
   X,
 } from "lucide-react";
-import type { Config, Preferences, Snapshot, Video } from "./types";
+import type { Config, Preferences, Snapshot, TrackingSchedule, Video } from "./types";
+import { runTiming } from "./runTiming";
 import Todo from "./Todo";
 import Updates from "./Updates";
+import { OptimisticSettings, changedFields } from "./optimisticSettings";
+import { pick, readUrlParams, writeUrlParams } from "./urlState";
 import icon from "../assets/tta-tray-icon.svg";
 
 type Page =
-  "Library" | "Creators" | "Discord" | "Todo" | "Settings" | "Advanced";
+  "Library" | "Creators" | "Discord" | "Todo" | "Settings";
 const nav = [
   { name: "Library", icon: LayoutGrid },
   { name: "Creators", icon: Users },
   { name: "Discord", icon: MessageCircle },
   { name: "Todo", icon: FileText },
   { name: "Settings", icon: Settings2 },
-  { name: "Advanced", icon: Terminal },
 ] as const;
+const pageFromUrl = (): Page =>
+  nav.find(({ name }) => name.toLowerCase() === readUrlParams().get("page")?.toLowerCase())?.name ?? "Library";
+const searchFromUrl = () => readUrlParams().get("q") ?? "";
 const bytes = (n: number) =>
   n >= 1e9
     ? `${(n / 1e9).toFixed(1)} GB`
@@ -66,11 +77,13 @@ const date = (value?: string) =>
         minute: "2-digit",
       })
     : "No completed check yet";
-const idsFrom = (value: string) =>
-  value
-    .split(/[\s,]+/)
-    .map((v) => v.trim())
-    .filter(Boolean);
+const runDuration = (seconds: number) => {
+  const total = Math.max(0, Math.floor(seconds));
+  const minutes = Math.floor(total / 60);
+  const remainder = total % 60;
+  return `${minutes ? `${minutes} min ` : ""}${remainder} ${remainder === 1 ? "second" : "seconds"}`;
+};
+const DEFAULT_WAIT_MINUTES = 5;
 const creatorFrom = (value: string) =>
   value
     .trim()
@@ -131,17 +144,22 @@ function Empty({
 function Section({
   title,
   description,
+  action,
   children,
 }: {
   title: string;
   description?: string;
+  action?: ReactNode;
   children: ReactNode;
 }) {
   return (
     <section className="panel">
-      <div className="section-title">
-        <h2>{title}</h2>
-        {description && <p>{description}</p>}
+      <div className={`section-title${action ? " with-action" : ""}`}>
+        <div>
+          <h2>{title}</h2>
+          {description && <p>{description}</p>}
+        </div>
+        {action}
       </div>
       {children}
     </section>
@@ -157,11 +175,12 @@ function AppVersion() {
   return <>{version}</>;
 }
 function ArchiveSummary({ data }: { data: Snapshot }) {
+  const downloaded = data.videos.filter((video) => video.status === "downloaded");
   const stats = [
-    ["Saved videos", data.videos.filter((video) => video.status === "downloaded").length.toLocaleString()],
-    ["Tracked creators", `${data.config.accounts.filter((account) => !account.endsWith(":false")).length}${data.config.download_fav ? " + Favorites" : ""}`],
+    ["Saved videos", downloaded.length.toLocaleString()],
+    ["Tracked creators", data.config.accounts.filter((account) => !account.endsWith(":false")).length.toLocaleString()],
+    ["TikTok Favorites", downloaded.filter((video) => video.favorite).length.toLocaleString()],
     ["Archive size", bytes(data.total_bytes)],
-    ["Last successful check", date(data.last_success)],
   ];
   return <dl className="archive-summary" aria-label="About your archive">
     {stats.map(([label, value]) => <div key={label}><dt>{label}</dt><dd>{value}</dd></div>)}
@@ -169,24 +188,66 @@ function ArchiveSummary({ data }: { data: Snapshot }) {
 }
 export default function App() {
   const [data, setData] = useState<Snapshot>();
-  const [page, setPage] = useState<Page>("Library");
+  const [now, setNow] = useState(Date.now());
+  useEffect(() => {
+    const timer = setInterval(() => setNow(Date.now()), 1000);
+    return () => clearInterval(timer);
+  }, []);
+  const [page, setPage] = useState<Page>(pageFromUrl);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
   const [connectionError, setConnectionError] = useState("");
   const [player, setPlayer] = useState<Video>();
   const [showSetup, setShowSetup] = useState(false);
-  const [search, setSearch] = useState("");
+  const [search, setSearch] = useState(searchFromUrl);
   const [setupDismissed, setSetupDismissed] = useState(false);
   const flushNotes = useRef<() => Promise<void>>(async () => {});
+  // Settings edits render immediately and persist in order in the background,
+  // so switches never wait on (or get disabled by) a save round trip.
+  const [settings] = useState(() => new OptimisticSettings<Snapshot>(setData));
+  // Each page change gets its own history entry with a fresh query, so
+  // page-specific state (library sort/filters) starts clean as on remount.
+  const navigate = (next: Page, nextSearch = search) => {
+    setSearch(nextSearch);
+    if (next === page) return;
+    writeUrlParams(
+      { page: next === "Library" ? null : next.toLowerCase(), q: nextSearch.trim() ? nextSearch : null },
+      { push: true, reset: true },
+    );
+    setPage(next);
+  };
+  useEffect(() => {
+    writeUrlParams({ q: search.trim() ? search : null });
+  }, [search]);
+  useEffect(() => {
+    const restore = () => {
+      setPage(pageFromUrl());
+      setSearch(searchFromUrl());
+    };
+    window.addEventListener("popstate", restore);
+    return () => window.removeEventListener("popstate", restore);
+  }, []);
   const refresh = useCallback(async () => {
     try {
-      setData(await invoke<Snapshot>("snapshot"));
+      await settings.refresh(() => invoke<Snapshot>("snapshot"));
       setConnectionError("");
     } catch (e) {
       setConnectionError(String(e));
     }
-  }, []);
+  }, [settings]);
+  const persistConfig = async (value: Snapshot) => {
+    await invoke("save_config", { value: value.config });
+    // The browser preview proxies to the installed desktop, which may be an
+    // older build that silently drops settings it does not know yet.
+    if (!isBrowserPreview) return;
+    const saved = await invoke<Snapshot>("snapshot");
+    const dropped = Object.keys(value.config).filter((key) => !(key in saved.config));
+    if (dropped.length)
+      throw new Error(
+        `The running desktop app is older than this preview and did not save: ${dropped.join(", ")}. Install the new desktop build to use these settings.`,
+      );
+  };
   useEffect(() => {
     if (!isAppAvailable()) return;
     void refresh();
@@ -213,8 +274,10 @@ export default function App() {
       await fn();
       await refresh();
       if (message) setNotice(message);
+      return true;
     } catch (e) {
       setError(String(e));
+      return false;
     } finally {
       setBusy(false);
     }
@@ -225,15 +288,38 @@ export default function App() {
         if (action === "quit") await flushNotes.current();
         await invoke("engine_action", { action, ids });
       },
-      ["retry", "recheck-favorites"].includes(action)
+      ["retry", "recheck-favorites", "download-video"].includes(action)
         ? "Queued. The current check will finish first."
         : undefined,
     );
-  const saveConfig = (config: Config) =>
-    task(
-      () => invoke("save_config", { value: config }),
-      "Settings saved. The watcher reads changes on its next check.",
-    );
+  const saveConfig = async (config: Config) => {
+    if (!data) return;
+    // Apply only the fields this edit changed so queued edits compose.
+    const changes = changedFields(data.config, config);
+    setError("");
+    try {
+      await settings.save((s) => ({ ...s, config: { ...s.config, ...changes } }), persistConfig);
+    } catch (e) {
+      setError(String(e));
+    }
+    void refresh();
+  };
+  const saveDiscordConfig = async (value: Config) => {
+    try {
+      // Patch only Discord fields so changes made on another page are
+      // preserved when Discord's debounce finishes.
+      await settings.save((s) => ({ ...s, config: {
+        ...s.config,
+        discord_uploads: value.discord_uploads,
+        discord_source_enabled: value.discord_source_enabled,
+        discord_max_upload_bytes: value.discord_max_upload_bytes,
+      } }), persistConfig);
+      void refresh();
+    } catch (error) {
+      setError("Could not save Discord changes. Return to Discord to retry.");
+      throw error;
+    }
+  };
   const openLocation = (kind: string, video?: Video) =>
     task(() =>
       invoke("open_location", {
@@ -277,21 +363,37 @@ export default function App() {
         )}
       </div>
     );
-  const savePreferences = (preferences: Preferences, autostart: boolean) =>
-    task(
-      () => invoke("save_preferences", { value: preferences, autostart }),
-      "Preferences saved.",
-    );
-  const connected = data.connected;
-  const status = data.stopping
-    ? "Finishing check"
-    : data.pending_mode === "login" || data.worker_mode === "login"
-      ? "Connecting TikTok"
-      : data.paused && data.worker_running
-        ? "Paused"
-        : data.worker_running
-          ? "Watching"
-          : "Stopped";
+  const savePreferences = async (preferences: Preferences, autostart: boolean) => {
+    setError("");
+    try {
+      await settings.save(
+        (s) => ({ ...s, preferences, autostart }),
+        (s) => invoke("save_preferences", { value: s.preferences, autostart: s.autostart }),
+      );
+    } catch (e) {
+      setError(String(e));
+    }
+    void refresh();
+  };
+  const timing = runTiming(data);
+  const nextRun = timing.nextRunAt ? new Date(timing.nextRunAt) : undefined;
+  const remaining = nextRun ? Math.max(0, Math.ceil((nextRun.getTime() - now) / 1000)) : 0;
+  const waiting = data.worker_running && (!!nextRun ||
+    (["watch", "dev"].includes(data.worker_mode) && !timing.startedAt && timing.completed));
+  const elapsed = timing.startedAt ? Math.max(0, (now - new Date(timing.startedAt).getTime()) / 1000) : undefined;
+  const runnerState = data.quitting
+    ? "Exiting after current run"
+    : data.stopping
+      ? "Finishing current run"
+      : data.worker_running && !["watch", "dev"].includes(data.worker_mode)
+        ? data.phase
+      : data.paused
+        ? data.worker_running && !waiting ? "Running · pausing after run" : "Paused"
+        : waiting
+          ? !nextRun || remaining > 0 ? "Waiting" : "Starting next run"
+          : data.worker_running
+            ? data.worker_mode === "watch" || data.worker_mode === "dev" ? "Running" : data.phase
+            : "Stopped";
   return (
     <>
       <div className="app-shell">
@@ -299,55 +401,37 @@ export default function App() {
           <div className="brand">
             <img src={icon} alt="" />
             <div>
-              TikTok Archiver<small>YOUR PERSONAL COLLECTION</small>
+              TikTok Archiver
             </div>
+            <Updates flushRef={flushNotes} />
           </div>
-          <div className="workspace-label">WORKSPACE</div>
           <nav>
             {nav.map(({ name, icon: Icon }) => (
               <button
                 key={name}
                 className={page === name ? "nav-item active" : "nav-item"}
-                onClick={() => setPage(name)}
+                onClick={() => navigate(name)}
               >
                 <Icon size={19} />
                 {name}
-                {name === "Library" && data.videos.length > 0 && (
-                  <span className="nav-count">
-                    {
-                      data.videos.filter((v) => v.status === "downloaded")
-                        .length
-                    }
-                  </span>
-                )}
               </button>
             ))}
           </nav>
-          <div className="sidebar-bottom">
-            <div className="session">
-              <span className={`status-dot ${connected ? "green" : ""}`} />
-              <div>
-                {connected ? "TikTok connected" : "TikTok disconnected"}
-                <small>Stored on this computer</small>
-              </div>
-            </div>
-            {!data.preferences.setup_complete && <button
-              className="text-button help-link"
-              onClick={() => setShowSetup(true)}
-            >
-              <CircleHelp size={16} />
-              Setup guide <ChevronRight size={15} />
-            </button>}
-            <small className="version">
-              Desktop <AppVersion />
-            </small>
-          </div>
-        </aside>
-        <main>
-          <header className="topbar">
+          <div className="sidebar-controls">
             <div className="header-status" role="status">
-              <strong>{data.phase}</strong>
-              <small>Last successful check: {date(data.last_success)}</small>
+              <strong>{runnerState}</strong>
+              {data.worker_running && !waiting && ["watch", "dev"].includes(data.worker_mode) && (
+                <span className="runner-schedule runner-timing">
+                  <span aria-label="Current run duration">{elapsed === undefined ? "n/a" : runDuration(elapsed)}</span>
+                  <span title="Estimated total duration based on previous completed runs">Est. total {timing.average === undefined ? "n/a" : runDuration(Math.round(timing.average))}</span>
+                </span>
+              )}
+              {waiting && !data.paused && !data.stopping && !data.quitting && (
+                <span className="runner-schedule runner-waiting">
+                  <span aria-label="Time until next run">{Math.floor(remaining / 60)}:{String(remaining % 60).padStart(2, "0")}</span>
+                  <time dateTime={timing.nextRunAt} title="Next run time">{nextRun ? nextRun.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" }) : "n/a"}</time>
+                </span>
+              )}
               {data.pending_mode && (
                 <small>Next operation: {data.pending_mode}</small>
               )}
@@ -356,44 +440,39 @@ export default function App() {
               <div className="archiver-controls" aria-label="Archiver controls">
                 <button
                   className="primary"
-                  disabled={busy || !data.connected || data.stopping}
+                  disabled={busy || !data.connected || data.stopping || data.quitting || !!data.pending_mode || (data.worker_running && !waiting)}
                   onClick={() => void action("check")}
                 >
-                  <RefreshCw size={16} /> Check now
+                  <RefreshCw size={16} /> Run now
                 </button>
                 <button
-                  disabled={busy || !data.connected}
+                  disabled={busy || !data.connected || data.stopping || data.quitting}
                   onClick={() => void action(data.paused ? "resume" : "pause")}
                 >
                   {data.paused ? <Play size={16} /> : <Pause size={16} />}
                   {data.paused ? "Resume" : "Pause"}
                 </button>
                 <button
-                  disabled={busy || data.stopping}
-                  onClick={() =>
-                    void action(data.worker_running ? "stop" : "start")
-                  }
+                  disabled={busy || data.quitting}
+                  title="Save notes and exit after the current run finishes"
+                  onClick={() => void action("quit")}
                 >
-                  {data.worker_running ? "Stop archiver" : "Start archiver"}
+                  <Power size={16} /> Exit app
                 </button>
               </div>
-              <span className="pill">
-                <span
-                  className={`status-dot ${data.worker_running && !data.paused ? "green" : ""}`}
-                />
-                {status}
-              </span>
-              <button
-                className="icon-button"
-                title="Open download folder"
-                aria-label="Open download folder"
-                disabled={busy}
-                onClick={() => void openLocation("archive")}
-              >
-                <FolderOpen size={18} />
-              </button>
             </div>
-          </header>
+          </div>
+          <div className="sidebar-bottom">
+            {!data.preferences.setup_complete && <button
+              className="text-button help-link"
+              onClick={() => setShowSetup(true)}
+            >
+              <CircleHelp size={16} />
+              Setup guide <ChevronRight size={15} />
+            </button>}
+          </div>
+        </aside>
+        <main>
           <div className={`content${page === "Library" ? " library-content" : ""}`}>
             {(error || connectionError) && (
               <div className="alert error" role="alert">
@@ -429,15 +508,21 @@ export default function App() {
                 afterward.
               </div>
             )}
-            <Updates settings={page === "Settings"} flushRef={flushNotes} />
             {page === "Library" && (
               <>
                 <div className="page-heading library-heading">
-                  <div>
+                  <div className="library-title">
                     <h1>Your library</h1>
-                    <p>
-                      The videos you care about, right here on your computer.
-                    </p>
+                    <button
+                      className="icon-button library-folder"
+                      title="Open download folder"
+                      aria-label="Open download folder"
+                      disabled={busy}
+                      onClick={() => void openLocation("archive")}
+                    >
+                      <FolderOpen size={28} />
+                    </button>
+                    <VideoDownloader busy={busy} action={action} />
                   </div>
                   <ArchiveSummary data={data} />
                 </div>
@@ -449,15 +534,22 @@ export default function App() {
                   play={setPlayer}
                   action={action}
                   openLocation={openLocation}
-                  addCreators={() => setPage("Creators")}
+                  addCreators={() => navigate("Creators")}
                 />
               </>
             )}
             {page === "Creators" && (
-              <Creators data={data} busy={busy} saveConfig={saveConfig} />
+              <Creators
+                data={data}
+                busy={busy}
+                saveConfig={saveConfig}
+                openCreator={(name) => {
+                  navigate("Library", `@${name}`);
+                }}
+              />
             )}
             {page === "Discord" && (
-              <Discord data={data} busy={busy} saveConfig={saveConfig} />
+              <Discord data={data} busy={busy} saveConfig={saveDiscordConfig} />
             )}
             {page === "Settings" && (
               <SettingsPage
@@ -471,27 +563,9 @@ export default function App() {
                 setup={() => setShowSetup(true)}
               />
             )}
-            {page === "Advanced" && (
-              <Advanced
-                data={data}
-                busy={busy}
-                task={task}
-                action={action}
-                openLocation={openLocation}
-              />
-            )}
             <div hidden={page !== "Todo"}>
               <Todo flushRef={flushNotes} />
             </div>
-            <footer>
-              <ShieldCheck size={14} />
-              Your archive stays on this computer.
-              <span>
-                {connected
-                  ? "Chrome session connected"
-                  : "Connect TikTok to start archiving"}
-              </span>
-            </footer>
           </div>
         </main>
       </div>
@@ -570,9 +644,34 @@ export default function App() {
   );
 }
 type Shared = { data: Snapshot; busy: boolean };
-type Action = (action: string, ids?: string[]) => Promise<void>;
-type Task = (fn: () => Promise<unknown>, message?: string) => Promise<void>;
-type OpenLocation = (kind: string, video?: Video) => Promise<void>;
+type Action = (action: string, ids?: string[]) => Promise<boolean>;
+type Task = (fn: () => Promise<unknown>, message?: string) => Promise<boolean>;
+// Downloads one video from a pasted link. IDs already in the archive retry
+// instead, so this also replaces the old Advanced recovery form.
+function VideoDownloader({ busy, action }: { busy: boolean; action: Action }) {
+  const [input, setInput] = useState("");
+  return (
+    <form
+      className="search video-downloader"
+      onSubmit={async (e) => {
+        e.preventDefault();
+        if (await action("download-video", [input.trim()])) setInput("");
+      }}
+    >
+      <Download size={16} />
+      <input
+        aria-label="TikTok video link or ID"
+        placeholder="Paste a TikTok video link or ID"
+        value={input}
+        onChange={(e) => setInput(e.target.value)}
+      />
+      <button className="primary" disabled={busy || !input.trim()}>
+        Download
+      </button>
+    </form>
+  );
+}
+type OpenLocation = (kind: string, video?: Video) => Promise<unknown>;
 function Library({
   data,
   search,
@@ -590,25 +689,105 @@ function Library({
   openLocation: OpenLocation;
   addCreators: () => void;
 }) {
-  const [filter, setFilter] = useState("all");
-  const [creator, setCreator] = useState("all");
-  const [pageNumber, setPageNumber] = useState(1);
+  const [filter, setFilter] = useState(() =>
+    pick(readUrlParams().get("filter"), ["all", "favorites", "pending", "failed", "missing"], "all"));
+  const [sortField, setSortField] = useState(() => pick(readUrlParams().get("sort"), ["date", "name"], "date"));
+  const [sortDirection, setSortDirection] = useState(() => pick(readUrlParams().get("dir"), ["asc", "desc"], "desc"));
+  const [selectedResolutions, setSelectedResolutions] = useState<string[] | null>(() => {
+    const res = readUrlParams().get("res");
+    return res === null ? null : res === "none" ? [] : res.split(",").filter(Boolean);
+  });
   useEffect(() => {
-    setPageNumber(1);
-  }, [filter, creator, search]);
-  const videos = data.videos.filter(
+    writeUrlParams({
+      filter: filter === "all" ? null : filter,
+      sort: sortField === "date" ? null : sortField,
+      dir: sortDirection === "desc" ? null : sortDirection,
+      res: selectedResolutions === null ? null : selectedResolutions.join(",") || "none",
+    });
+  }, [filter, sortField, sortDirection, selectedResolutions]);
+  const [visibleCount, setVisibleCount] = useState(48);
+  const loadMoreRef = useRef<HTMLButtonElement>(null);
+  const pendingCount = data.videos.filter((video) => video.status === "pending").length;
+  const [suggestionsOpen, setSuggestionsOpen] = useState(false);
+  const [activeSuggestion, setActiveSuggestion] = useState(-1);
+  const usernameQuery = search.trim().replace(/^@/, "").toLowerCase();
+  const usernames = [...new Set([
+    ...data.config.accounts.map((account) => account.replace(/:false$/, "")),
+    ...data.videos.map((video) => video.creator),
+  ].map((username) => username.trim().replace(/^@/, "").toLowerCase()).filter(Boolean))];
+  const suggestions = usernameQuery
+    ? usernames.filter((username) => username.startsWith(usernameQuery)).sort((a, b) => a.localeCompare(b))
+    : [];
+  const showSuggestions = suggestionsOpen && suggestions.length > 0;
+  const chooseUsername = (username: string) => {
+    setSearch(username);
+    setSuggestionsOpen(false);
+    setActiveSuggestion(-1);
+  };
+  useEffect(() => {
+    setVisibleCount(48);
+  }, [filter, selectedResolutions, sortField, sortDirection, search]);
+  const matchingVideos = data.videos.filter(
     (v) =>
       (filter === "all" ||
         (filter === "favorites" ? v.favorite : v.status === filter)) &&
-      (creator === "all" || v.creator === creator) &&
-      `${v.creator} ${v.id}`.toLowerCase().includes(search.toLowerCase()),
+      `${v.creator} ${v.id}`.toLowerCase().includes(search.trim().replace(/^@/, "").toLowerCase()),
   );
-  const pageCount = Math.max(1, Math.ceil(videos.length / 48));
-  const currentPage = Math.min(pageNumber, pageCount);
-  const visibleVideos = videos.slice((currentPage - 1) * 48, currentPage * 48);
+  const resolutionKey = (v: Video) => {
+    if (!v.resolution) return "Unknown";
+    const edge = Math.min(v.resolution.width, v.resolution.height);
+    if (edge >= 1800) return "2160p";
+    if (edge >= 1260) return "1440p";
+    if (edge >= 900) return "1080p";
+    if (edge >= 600) return "720p";
+    if (edge >= 420) return "480p";
+    if (edge >= 300) return "360p";
+    if (edge >= 200) return "240p";
+    return "Other";
+  };
+  const resolutionOrder = ["2160p", "1440p", "1080p", "720p", "480p", "360p", "240p", "Other", "Unknown"];
+  const resolutionCounts = new Map<string, number>();
+  for (const video of matchingVideos) {
+    const key = resolutionKey(video);
+    resolutionCounts.set(key, (resolutionCounts.get(key) ?? 0) + 1);
+  }
+  const resolutions = [...resolutionCounts.keys()].sort(
+    (a, b) => resolutionOrder.indexOf(a) - resolutionOrder.indexOf(b),
+  );
+  const videos = matchingVideos
+    .filter((v) => selectedResolutions === null || selectedResolutions.includes(resolutionKey(v)))
+    .sort((a, b) => {
+      let result = 0;
+      if (sortField === "name") {
+        const filename = (video: Video) => video.path.split(/[\\/]/).pop() || `${video.id}.mp4`;
+        result = filename(a).localeCompare(filename(b), undefined, { numeric: true, sensitivity: "base" });
+      } else {
+        const av = a.downloaded_at ? Date.parse(a.downloaded_at) : null;
+        const bv = b.downloaded_at ? Date.parse(b.downloaded_at) : null;
+        const missingA = av === null || !Number.isFinite(av);
+        const missingB = bv === null || !Number.isFinite(bv);
+        if (missingA || missingB) return missingA === missingB ? 0 : missingA ? 1 : -1;
+        result = av - bv;
+      }
+      return sortDirection === "asc" ? result : -result;
+    });
+  const visibleVideos = videos.slice(0, visibleCount);
+  const hasMore = visibleCount < videos.length;
+  useEffect(() => {
+    const target = loadMoreRef.current;
+    if (!target || !hasMore) return;
+    const observer = new IntersectionObserver((entries) => {
+      if (entries.some((entry) => entry.isIntersecting)) {
+        setVisibleCount((count) => Math.min(count + 48, videos.length));
+      }
+    }, { rootMargin: "0px 0px 200px 0px" });
+    observer.observe(target);
+    return () => observer.disconnect();
+  }, [hasMore, visibleCount, videos.length]);
   return (
     <>
       <div className="library-toolbar">
+        <div className="library-navigation">
         <div className="tabs">
           {[
             ["all", "All videos"],
@@ -623,29 +802,114 @@ function Library({
               onClick={() => setFilter(key)}
             >
               {key === "favorites" && <Heart size={14} />} {label}
+              {key === "pending" && pendingCount > 0 && (
+                <sup className="filter-count" aria-label={`${pendingCount} pending videos`}>{pendingCount.toLocaleString()}</sup>
+              )}
             </button>
           ))}
         </div>
+
+        </div>
         <div className="filters">
-          <div className="search">
+        <div className="sort-buttons" role="group" aria-label="Sort videos">
+          {[["date", "Date"], ["name", "Name"]].map(([key, label]) => (
+            <button
+              key={key}
+              aria-pressed={sortField === key}
+              aria-label={sortField === key ? `Sort by ${label}, ${sortDirection === "asc" ? "ascending" : "descending"}. Click to reverse direction` : `Sort by ${label}`}
+              className={sortField === key ? "selected" : ""}
+              onClick={() => {
+                if (sortField === key) setSortDirection((direction) => direction === "asc" ? "desc" : "asc");
+                else setSortField(key);
+              }}
+            >
+              {label}
+              {sortField === key && (sortDirection === "asc" ? <ArrowUp size={14} /> : <ArrowDown size={14} />)}
+            </button>
+          ))}
+        </div>
+          <div className="library-controls">
+            <details className="resolution-filter">
+              <summary>Resolution ({selectedResolutions === null ? "All" : `${selectedResolutions.length}/${resolutions.length}`})</summary>
+              <div className="resolution-options">
+                <div className="resolution-actions">
+                  <button type="button" onClick={() => setSelectedResolutions(null)}>All resolutions</button>
+                  <button type="button" onClick={() => setSelectedResolutions([])}>None</button>
+                </div>
+                {resolutions.map((resolution) => {
+                  const selected = selectedResolutions === null || selectedResolutions.includes(resolution);
+                  return <label key={resolution}>
+                    <input
+                      type="checkbox"
+                      checked={selected}
+                      onChange={() => {
+                        const current = selectedResolutions ?? resolutions;
+                        const next = selected ? current.filter((value) => value !== resolution) : [...current, resolution];
+                        setSelectedResolutions(next.length === resolutions.length ? null : next);
+                      }}
+                    />
+                    <span>{resolution}</span>
+                    <small>{resolutionCounts.get(resolution)?.toLocaleString()}</small>
+                  </label>;
+                })}
+              </div>
+            </details>
+          </div>
+          <div className="search username-search">
             <Search size={16} />
             <input
               aria-label="Search videos"
               placeholder="Search creator or video ID"
               value={search}
-              onChange={(e) => setSearch(e.target.value)}
+              role="combobox"
+              autoComplete="off"
+              aria-autocomplete="list"
+              aria-expanded={showSuggestions}
+              aria-controls={showSuggestions ? "library-usernames" : undefined}
+              aria-activedescendant={showSuggestions && activeSuggestion >= 0 && activeSuggestion < suggestions.length ? `library-username-${activeSuggestion}` : undefined}
+              onFocus={() => { setSuggestionsOpen(true); setActiveSuggestion(-1); }}
+              onBlur={() => setSuggestionsOpen(false)}
+              onChange={(e) => {
+                setSearch(e.target.value);
+                setSuggestionsOpen(true);
+                setActiveSuggestion(-1);
+              }}
+              onKeyDown={(e) => {
+                if (e.key === "Escape") {
+                  setSuggestionsOpen(false);
+                  setActiveSuggestion(-1);
+                } else if (suggestions.length && (e.key === "ArrowDown" || e.key === "ArrowUp")) {
+                  e.preventDefault();
+                  setSuggestionsOpen(true);
+                  setActiveSuggestion((index) => e.key === "ArrowDown"
+                    ? (index + 1) % suggestions.length
+                    : (index <= 0 ? suggestions.length - 1 : index - 1));
+                } else if (e.key === "Enter" && showSuggestions && activeSuggestion >= 0 && activeSuggestion < suggestions.length) {
+                  e.preventDefault();
+                  chooseUsername(suggestions[activeSuggestion]);
+                }
+              }}
             />
+            {showSuggestions && (
+              <div className="username-suggestions" id="library-usernames" role="listbox" aria-label="Matching usernames">
+                {suggestions.map((username, index) => (
+                  <button
+                    type="button"
+                    key={username}
+                    id={`library-username-${index}`}
+                    role="option"
+                    aria-selected={activeSuggestion === index}
+                    tabIndex={-1}
+                    className={activeSuggestion === index ? "selected" : ""}
+                    onMouseDown={(e) => e.preventDefault()}
+                    onClick={() => chooseUsername(username)}
+                  >
+                    {username}
+                  </button>
+                ))}
+              </div>
+            )}
           </div>
-          <select
-            aria-label="Filter creator"
-            value={creator}
-            onChange={(e) => setCreator(e.target.value)}
-          >
-            <option value="all">All creators</option>
-            {[...new Set(data.videos.map((v) => v.creator))].sort().map((c) => (
-              <option key={c}>{c}</option>
-            ))}
-          </select>
         </div>
       </div>
       {videos.length === 0 ? (
@@ -725,13 +989,15 @@ function Library({
                   <span className={`badge ${v.status}`}>{v.status}</span>
                 </div>
                 <div className="card-actions">
-                  <button
+                  <a
+                    href={v.url}
+                    target="_blank"
+                    rel="noopener noreferrer"
                     aria-label={`Open TikTok for ${v.id}`}
                     title="View on TikTok"
-                    onClick={() => void openLocation("tiktok", v)}
                   >
                     <ExternalLink size={15} />
-                  </button>
+                  </a>
                   {v.status === "downloaded" ? (
                     <button
                       aria-label={`Reveal ${v.id} in folder`}
@@ -756,38 +1022,313 @@ function Library({
         </div>
       )}
       <div className="list-summary">
-        {videos.length} video{videos.length === 1 ? "" : "s"} · duplicates in
+        {visibleVideos.length} of {videos.length} video{videos.length === 1 ? "" : "s"} · duplicates in
         creator and Favorites folders appear separately
       </div>
-      {pageCount > 1 && (
-        <div className="pagination">
+      {hasMore && (
+        <div className="library-load-more">
           <button
-            disabled={currentPage === 1}
-            onClick={() => setPageNumber(currentPage - 1)}
+            ref={loadMoreRef}
+            onClick={() => setVisibleCount((count) => Math.min(count + 48, videos.length))}
           >
-            <ArrowLeft size={15} />
-            Previous
-          </button>
-          <span>
-            Page {currentPage} of {pageCount}
-          </span>
-          <button
-            disabled={currentPage === pageCount}
-            onClick={() => setPageNumber(currentPage + 1)}
-          >
-            Next
-            <ArrowRight size={15} />
+            Load {Math.min(48, videos.length - visibleCount)} more videos
           </button>
         </div>
       )}
     </>
   );
 }
+const SCHEDULE_UNITS = [
+  { label: "minutes", minutes: 1 },
+  { label: "hours", minutes: 60 },
+  { label: "days", minutes: 24 * 60 },
+  { label: "weeks", minutes: 7 * 24 * 60 },
+];
+const splitInterval = (minutes: number) => {
+  const unit = [...SCHEDULE_UNITS].reverse().find((u) => minutes % u.minutes === 0) ?? SCHEDULE_UNITS[0];
+  return { amount: minutes / unit.minutes, unit };
+};
+const describeInterval = (minutes: number) => {
+  const { amount, unit } = splitInterval(minutes);
+  return amount === 1 ? `Every ${unit.label.slice(0, -1)}` : `Every ${amount} ${unit.label}`;
+};
+const shortSpan = (ms: number) => {
+  const minutes = Math.max(1, Math.round(ms / 60000));
+  if (minutes < 60) return `${minutes}m`;
+  if (minutes < 48 * 60) return `${Math.round(minutes / 60)}h`;
+  return `${Math.round(minutes / (24 * 60))}d`;
+};
+function ScheduleForm({
+  initial,
+  onSave,
+  onCancel,
+}: {
+  initial?: TrackingSchedule;
+  onSave: (name: string, intervalMinutes: number) => Promise<void>;
+  onCancel: () => void;
+}) {
+  const split = splitInterval(initial?.interval_minutes ?? 7 * 24 * 60);
+  const [name, setName] = useState(initial?.name ?? "");
+  const [amount, setAmount] = useState(String(split.amount));
+  const [unit, setUnit] = useState(split.unit.minutes);
+  const valid = name.trim() !== "" && Number.isInteger(Number(amount)) && Number(amount) >= 1;
+  return (
+    <form
+      className="schedule-form"
+      onSubmit={(e) => {
+        e.preventDefault();
+        if (valid) void onSave(name.trim(), Number(amount) * unit);
+      }}
+    >
+      <input
+        aria-label="Schedule name"
+        placeholder="Name, e.g. Weekly"
+        maxLength={40}
+        autoFocus
+        value={name}
+        onChange={(e) => setName(e.target.value)}
+      />
+      <span>Every</span>
+      <input
+        aria-label="Check every"
+        type="number"
+        min="1"
+        step="1"
+        value={amount}
+        onChange={(e) => setAmount(e.target.value)}
+      />
+      <select aria-label="Interval unit" value={unit} onChange={(e) => setUnit(Number(e.target.value))}>
+        {SCHEDULE_UNITS.map((u) => (
+          <option key={u.minutes} value={u.minutes}>
+            {u.label}
+          </option>
+        ))}
+      </select>
+      <button className="primary" disabled={!valid}>
+        {initial ? "Save" : "Add"}
+      </button>
+      <button type="button" onClick={onCancel}>
+        Cancel
+      </button>
+    </form>
+  );
+}
+function SchedulesDialog({
+  data,
+  saveConfig,
+  onClose,
+}: Shared & { saveConfig: (c: Config) => Promise<void>; onClose: () => void }) {
+  const [editing, setEditing] = useState<string | null>(null);
+  useEffect(() => {
+    const close = (e: KeyboardEvent) => e.key === "Escape" && !editing && onClose();
+    window.addEventListener("keydown", close);
+    return () => window.removeEventListener("keydown", close);
+  }, [editing]);
+  const schedules = data.config.tracking_schedules ?? [];
+  const assignments = data.config.creator_schedules ?? {};
+  const save = async (next: TrackingSchedule[], creator_schedules = assignments) => {
+    await saveConfig({ ...data.config, tracking_schedules: next, creator_schedules });
+    setEditing(null);
+  };
+  const remove = async (schedule: TrackingSchedule) => {
+    const users = Object.keys(assignments).filter((name) => assignments[name] === schedule.id);
+    if (
+      users.length &&
+      !(await confirm(
+        `${users.length} creator${users.length === 1 ? "" : "s"} on "${schedule.name}" will move to Normal.`,
+        { title: "Delete schedule", kind: "warning" },
+      ))
+    )
+      return;
+    await save(
+      schedules.filter((s) => s.id !== schedule.id),
+      Object.fromEntries(Object.entries(assignments).filter(([, id]) => id !== schedule.id)),
+    );
+  };
+  return (
+    <div className="modal-backdrop" onClick={onClose}>
+      <section
+        className="schedule-modal"
+        role="dialog"
+        aria-modal="true"
+        aria-label="Check schedules"
+        onClick={(e) => e.stopPropagation()}
+      >
+      <div className="modal-heading">
+        <div>
+          <h2>Check schedules</h2>
+          <small>Normal checks a creator on every run. Add slower schedules for creators who rarely post.</small>
+        </div>
+        <button className="icon-button" aria-label="Close schedules" onClick={onClose}>
+          <X />
+        </button>
+      </div>
+      <div className="schedule-list">
+        <div className="schedule-row">
+          <div>
+            <strong>Normal</strong>
+            <small>Every run · every {data.config.poll_interval_minutes ?? DEFAULT_WAIT_MINUTES} min</small>
+          </div>
+          <span className="schedule-locked">
+            <Lock size={13} />
+            Built in
+          </span>
+        </div>
+        {schedules.map((schedule) =>
+          editing === schedule.id ? (
+            <ScheduleForm
+              key={schedule.id}
+              initial={schedule}
+              onCancel={() => setEditing(null)}
+              onSave={(name, interval_minutes) =>
+                save(schedules.map((s) => (s.id === schedule.id ? { ...s, name, interval_minutes } : s)))
+              }
+            />
+          ) : (
+            <div className="schedule-row" key={schedule.id}>
+              <div>
+                <strong>{schedule.name}</strong>
+                <small>
+                  {describeInterval(schedule.interval_minutes)} ·{" "}
+                  {Object.values(assignments).filter((id) => id === schedule.id).length} creator(s)
+                </small>
+              </div>
+              <button className="icon-button" aria-label={`Edit ${schedule.name}`} onClick={() => setEditing(schedule.id)}>
+                <Pencil size={15} />
+              </button>
+              <button className="icon-button" aria-label={`Delete ${schedule.name}`} onClick={() => void remove(schedule)}>
+                <Trash2 size={16} />
+              </button>
+            </div>
+          ),
+        )}
+        {editing === "new" ? (
+          <ScheduleForm
+            onCancel={() => setEditing(null)}
+            onSave={(name, interval_minutes) =>
+              save([...schedules, { id: crypto.randomUUID(), name, interval_minutes }])
+            }
+          />
+        ) : (
+          <button className="schedule-add" onClick={() => setEditing("new")}>
+            <Plus size={16} />
+            Add schedule
+          </button>
+        )}
+      </div>
+      </section>
+    </div>
+  );
+}
+function CreatorScheduleMenu({
+  name,
+  enabled,
+  value,
+  schedules,
+  disabled,
+  onToggle,
+  onChange,
+  onManage,
+}: {
+  name: string;
+  enabled: boolean;
+  value: string;
+  schedules: TrackingSchedule[];
+  disabled: boolean;
+  onToggle: () => void;
+  onChange: (value: string) => void;
+  onManage: () => void;
+}) {
+  const [open, setOpen] = useState(false);
+  const ref = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (!open) return;
+    const outside = (e: MouseEvent) => !ref.current?.contains(e.target as Node) && setOpen(false);
+    const escape = (e: KeyboardEvent) => e.key === "Escape" && setOpen(false);
+    document.addEventListener("mousedown", outside);
+    window.addEventListener("keydown", escape);
+    return () => {
+      document.removeEventListener("mousedown", outside);
+      window.removeEventListener("keydown", escape);
+    };
+  }, [open]);
+  const options = [
+    { id: "normal", label: "Normal", detail: "Every run" },
+    ...schedules.map((s) => ({ id: s.id, label: s.name, detail: describeInterval(s.interval_minutes) })),
+  ];
+  const current = options.find((o) => o.id === value) ?? options[0];
+  const tone = disabled || !enabled
+    ? "is-paused"
+    : current.id === "normal" ? "is-tracking is-normal" : "is-tracking";
+  const title = disabled ? "Set Creators to Active to manage individual creators." : undefined;
+  return (
+    <div className={`schedule-menu creator-tracking ${tone}`} ref={ref}>
+      <button
+        className="schedule-toggle"
+        aria-pressed={enabled}
+        aria-label={`${enabled ? "Turn off" : "Turn on"} @${name} (${current.label})`}
+        title={title}
+        disabled={disabled}
+        onClick={onToggle}
+      >
+        {enabled ? <Clock size={14} /> : <Pause size={14} />}
+        <span>{enabled ? current.label : "Off"}</span>
+      </button>
+      <button
+        className="schedule-pick"
+        aria-haspopup="menu"
+        aria-expanded={open}
+        aria-label={`Choose schedule for @${name}`}
+        title={title}
+        disabled={disabled}
+        onClick={() => setOpen(!open)}
+      >
+        <ChevronDown size={14} />
+      </button>
+      {open && (
+        <div className="schedule-menu-list" role="menu">
+          {options.map((o) => (
+            <button
+              key={o.id}
+              role="menuitemradio"
+              aria-checked={o.id === current.id}
+              onClick={() => {
+                setOpen(false);
+                if (o.id !== current.id || !enabled) onChange(o.id);
+              }}
+            >
+              <span>
+                <strong>{o.label}</strong>
+                <small>{o.detail}</small>
+              </span>
+              {o.id === current.id && <Check size={14} />}
+            </button>
+          ))}
+          <button
+            role="menuitem"
+            className="schedule-menu-manage"
+            onClick={() => {
+              setOpen(false);
+              onManage();
+            }}
+          >
+            <Settings2 size={14} />
+            Manage schedules…
+          </button>
+        </div>
+      )}
+    </div>
+  );
+}
 function Creators({
   data,
   busy,
   saveConfig,
-}: Shared & { saveConfig: (c: Config) => Promise<void> }) {
+  openCreator,
+}: Shared & {
+  saveConfig: (c: Config) => Promise<void>;
+  openCreator: (name: string) => void;
+}) {
   const [input, setInput] = useState("");
   const add = async () => {
     const name = creatorFrom(input);
@@ -798,19 +1339,72 @@ function Creators({
     });
     setInput("");
   };
+  const [managing, setManaging] = useState(false);
+  const schedules = data.config.tracking_schedules ?? [];
+  // Priority order: Normal (every run) first, then custom schedules by how often they check.
+  const checkInterval = (entry: string) =>
+    schedules.find((s) => s.id === data.config.creator_schedules?.[entry.replace(/:false$/, "")])
+      ?.interval_minutes ?? 0;
+  // Normal and Off need no schedule entry; Off keeps the existing ":false" flag.
+  // A creator turned off keeps its schedule for when it is turned back on;
+  // picking a schedule from the menu also turns the creator on.
+  const setSchedule = (index: number, name: string, value: string) => {
+    const creator_schedules = { ...data.config.creator_schedules };
+    if (value === "normal") delete creator_schedules[name];
+    else creator_schedules[name] = value;
+    void saveConfig({
+      ...data.config,
+      accounts: data.config.accounts.map((a, i) => (i === index ? name : a)),
+      creator_schedules,
+    });
+  };
   return (
     <>
       <div className="page-heading">
         <div>
-          <div className="eyebrow">MAKE IT YOURS</div>
-          <h1>Creators & Favorites</h1>
-          <p>Choose what the archiver keeps an eye on.</p>
+          <h1>Tracking & Downloads</h1>
         </div>
       </div>
+      <Section title="What to track">
+        <Toggle
+          checked={data.config.download_fav}
+          onChange={(v) => void saveConfig({ ...data.config, download_fav: v })}
+          label="Track Favorites"
+          description="Check your TikTok Favorites for new videos and download them to the Favorites folder."
+        />
+      </Section>
+      {managing && (
+        <SchedulesDialog data={data} busy={busy} saveConfig={saveConfig} onClose={() => setManaging(false)} />
+      )}
       <Section
-        title="Tracked creators"
-        description="Existing posts and new posts are discovered when a creator is checked."
+        title="Creators"
+        action={
+          <div className="creator-actions">
+          <button className="creator-schedules" onClick={() => setManaging(true)}>
+            <Clock size={16} />
+            Schedules
+          </button>
+          <button
+            className={`creator-tracking ${data.config.poll_accounts ? "is-tracking" : "is-paused"}`}
+            aria-pressed={data.config.poll_accounts}
+            aria-label={data.config.poll_accounts ? "Creators active. Pause all creators" : "Creators inactive. Resume all creators"}
+            onClick={() =>
+              void saveConfig({ ...data.config, poll_accounts: !data.config.poll_accounts })
+            }
+          >
+            {data.config.poll_accounts ? <Pause size={18} /> : <Play size={18} />}
+            {data.config.poll_accounts ? "Active" : "Inactive"}
+          </button>
+          </div>
+        }
       >
+        {!data.config.poll_accounts && (
+          <p className="creator-tracking-notice" role="status">
+            {data.config.download_fav
+              ? "Creator tracking is off. No creators are being checked. Favorites tracking is still on."
+              : "Nothing is being tracked. Favorites and creator tracking are both off."}
+          </p>
+        )}
         <form
           className="add-creator"
           onSubmit={(e) => {
@@ -824,18 +1418,20 @@ function Creators({
             value={input}
             onChange={(e) => setInput(e.target.value)}
           />
-          <button className="primary" disabled={busy || !input.trim()}>
+          <button className="primary" disabled={!input.trim()}>
             <Plus size={17} />
             Add creator
           </button>
         </form>
         {data.config.accounts.length ? (
-          data.config.accounts
+          <div className="creator-grid">
+          {data.config.accounts
             .map((entry, index) => ({ entry, index }))
             .sort(
               (a, b) =>
                 Number(a.entry.endsWith(":false")) -
                   Number(b.entry.endsWith(":false")) ||
+                checkInterval(a.entry) - checkInterval(b.entry) ||
                 a.entry
                   .replace(/:false$/, "")
                   .localeCompare(b.entry.replace(/:false$/, ""), undefined, {
@@ -848,19 +1444,35 @@ function Creators({
               const count = data.videos.filter(
                 (v) => v.creator === name && v.status === "downloaded",
               ).length;
+              const schedule = schedules.find((s) => s.id === data.config.creator_schedules?.[name]);
+              const lastCheck = data.creator_checks?.[name];
+              const nextCheck = schedule && lastCheck
+                ? new Date(lastCheck).getTime() + schedule.interval_minutes * 60000 - Date.now()
+                : 0;
               return (
-                <div className="creator-row" key={`${entry}:${index}`}>
+                <div className={`creator-row${data.config.poll_accounts ? "" : " tracking-off"}`} key={`${entry}:${index}`}>
                   <div className="avatar">{name.slice(0, 1).toUpperCase()}</div>
                   <div className="creator-name">
-                    <strong>@{name}</strong>
-                    <small>{count} saved videos</small>
+                    <button
+                      className="creator-name-link"
+                      onClick={() => openCreator(name)}
+                      aria-label={`View @${name} in library`}
+                    >
+                      <strong>@{name}</strong>
+                      <small>
+                        {count} Videos
+                        {schedule && enabled && data.config.poll_accounts &&
+                          (nextCheck > 0 ? ` · next check in ${shortSpan(nextCheck)}` : " · due next run")}
+                      </small>
+                    </button>
                   </div>
-                  <span className={`badge ${enabled ? "downloaded" : ""}`}>
-                    {enabled ? "Tracking" : "Paused"}
-                  </span>
-                  <button
-                    disabled={busy}
-                    onClick={() =>
+                  <CreatorScheduleMenu
+                    name={name}
+                    enabled={enabled}
+                    value={schedule?.id ?? "normal"}
+                    schedules={schedules}
+                    disabled={!data.config.poll_accounts}
+                    onToggle={() =>
                       void saveConfig({
                         ...data.config,
                         accounts: data.config.accounts.map((a, i) =>
@@ -868,14 +1480,12 @@ function Creators({
                         ),
                       })
                     }
-                  >
-                    {enabled ? <Pause size={15} /> : <Play size={15} />}{" "}
-                    {enabled ? "Pause" : "Track"}
-                  </button>
+                    onChange={(value) => setSchedule(index, name, value)}
+                    onManage={() => setManaging(true)}
+                  />
                   <button
                     className="icon-button"
                     aria-label={`Remove ${name}`}
-                    disabled={busy}
                     onClick={() =>
                       void saveConfig({
                         ...data.config,
@@ -889,38 +1499,14 @@ function Creators({
                   </button>
                 </div>
               );
-            })
+            })}
+          </div>
         ) : (
           <Empty
             title="Who do you want to keep?"
             description="Paste a profile link or type a creator's username above."
           />
         )}
-        <p className="hint">
-          Removing a creator stops tracking. Their saved videos stay in your
-          library.
-        </p>
-      </Section>
-      <Section
-        title="Your TikTok Favorites"
-        description="Archive Favorites from the TikTok account connected on this computer."
-      >
-        <Toggle
-          checked={data.config.download_fav}
-          disabled={busy}
-          onChange={(v) => void saveConfig({ ...data.config, download_fav: v })}
-          label="Save my Favorites"
-          description="Favorites are kept in their own folder."
-        />
-        <Toggle
-          checked={data.config.poll_accounts}
-          disabled={busy}
-          onChange={(v) =>
-            void saveConfig({ ...data.config, poll_accounts: v })
-          }
-          label="Check creator profiles"
-          description="Turn this off to watch only your Favorites."
-        />
       </Section>
     </>
   );
@@ -950,9 +1536,59 @@ function Discord({
     () => ({ ...data.config.discord_source_enabled }),
   );
   const [collapsedSources, setCollapsedSources] = useState<Record<string, boolean>>({});
-  const [limit, setLimit] = useState(
-    data.config.discord_max_upload_bytes / 1e6,
+  const [autosaveError, setAutosaveError] = useState("");
+  const settings = {
+    discord_uploads: draft.reduce<Config["discord_uploads"]>(
+      (uploads, { source, enabled, webhook_url, nickname }) => {
+        (uploads[source] ??= []).push({ enabled, webhook_url: webhook_url.trim(), nickname: nickname?.trim() ?? "" });
+        return uploads;
+      }, {},
+    ),
+    discord_source_enabled: sourceEnabled,
+  };
+  const validDiscordSettings = draft.every((row) =>
+    /^https:\/\/(discord\.com|discordapp\.com)\/api\/webhooks\/[^\s/]+\/[^\s]+$/.test(row.webhook_url.trim()),
   );
+  const signature = JSON.stringify(settings);
+  const observedSettings = useRef(signature);
+  const pendingSettings = useRef<typeof settings | null>(null);
+  const latestSettings = useRef(settings);
+  const latestValid = useRef(validDiscordSettings);
+  const latestConfig = useRef(data.config);
+  const latestSave = useRef(saveConfig);
+  const saveQueue = useRef(Promise.resolve());
+  latestSettings.current = settings;
+  latestValid.current = validDiscordSettings;
+  latestConfig.current = data.config;
+  latestSave.current = saveConfig;
+  const flushDiscordSettings = useCallback(() => {
+    const value = pendingSettings.current;
+    if (!value) return;
+    pendingSettings.current = null;
+    saveQueue.current = saveQueue.current
+      .then(() => latestSave.current({ ...latestConfig.current, ...value }))
+      .then(() => {
+        if (pendingSettings.current && JSON.stringify(pendingSettings.current) === JSON.stringify(value)) {
+          pendingSettings.current = null;
+        }
+        setAutosaveError("");
+      })
+      .catch(() => {
+        if (latestValid.current) pendingSettings.current ??= latestSettings.current;
+        setAutosaveError("Could not save Discord changes. Try again.");
+      });
+  }, []);
+  useEffect(() => {
+    if (observedSettings.current === signature) return;
+    observedSettings.current = signature;
+    setAutosaveError("");
+    pendingSettings.current = validDiscordSettings ? settings : null;
+    if (!validDiscordSettings) return;
+    const timer = setTimeout(flushDiscordSettings, 500);
+    return () => clearTimeout(timer);
+  }, [signature, validDiscordSettings, flushDiscordSettings]);
+  // Save a valid edit if the user leaves this page before the debounce expires.
+  useEffect(() => () => flushDiscordSettings(), [flushDiscordSettings]);
   const sources = [
     ...new Set([
       ...data.config.accounts.map((a) => a.replace(/:false$/, "")),
@@ -960,20 +1596,11 @@ function Discord({
       ...draft.map((destination) => destination.source),
     ]),
   ];
-  const jobs = Object.values(data.uploads) as {
-    source?: string;
-    upload_source?: string;
-    id?: string | number;
-    status?: unknown;
-    last_error?: string;
-  }[];
   return (
     <>
       <div className="page-heading">
         <div>
-          <div className="eyebrow">OPTIONAL CONNECTIONS</div>
           <h1>Send to Discord</h1>
-          <p>Send new downloads to channels you choose.</p>
         </div>
       </div>
       <Section
@@ -1234,69 +1861,12 @@ function Discord({
               </div>
             );
           })}
-        <label className="field compact">
-          <span>Maximum upload size (MB)</span>
-          <input
-            type="number"
-            min="0.1"
-            step="0.1"
-            value={limit}
-            onChange={(e) => setLimit(Number(e.target.value))}
-          />
-          <small>
-            Files above this size are kept locally and skipped for Discord.
-          </small>
-        </label>
-        <button
-          className="primary"
-          disabled={busy}
-          onClick={() =>
-            void saveConfig({
-              ...data.config,
-              discord_uploads: draft.reduce<Config["discord_uploads"]>(
-                (uploads, { source, enabled, webhook_url, nickname }) => {
-                  (uploads[source] ??= []).push({
-                    enabled,
-                    webhook_url: webhook_url.trim(),
-                    nickname: nickname?.trim() ?? "",
-                  });
-                  return uploads;
-                },
-                {},
-              ),
-              discord_source_enabled: sourceEnabled,
-              discord_max_upload_bytes: Math.round(limit * 1e6),
-            })
-          }
-        >
-          <Check size={16} />
-          Save Discord settings
-        </button>
-      </Section>
-      <Section title="Upload history">
-        {jobs.length ? (
-          <div className="upload-list">
-            {jobs.map((job, i) => (
-              <div className="upload-row" key={i}>
-                <span>
-                  {job.upload_source ?? job.source ?? "Video"} ·{" "}
-                  {String(job.id ?? "")}
-                </span>
-                <code>
-                  {typeof job.status === "string"
-                    ? job.status
-                    : JSON.stringify(job.status)}
-                </code>
-                {job.last_error && <small>{job.last_error}</small>}
-              </div>
-            ))}
-          </div>
-        ) : (
-          <p className="hint">
-            No uploads yet. Enabled sources will send their next completed
-            downloads.
+        {(autosaveError || !validDiscordSettings) && (
+          <p className="warning-text" role="alert">
+            {autosaveError || "Enter a complete Discord webhook URL to save changes."}
           </p>
         )}
+        {autosaveError && <button disabled={!validDiscordSettings} onClick={() => flushDiscordSettings()}>Retry saving changes</button>}
       </Section>
     </>
   );
@@ -1319,8 +1889,15 @@ function SettingsPage({
   setup: () => void;
 }) {
   const [folder, setFolder] = useState(data.config.download_dir);
-  const [prefs, setPrefs] = useState(data.preferences);
-  const [startup, setStartup] = useState(data.autostart);
+  const [waitMinutes, setWaitMinutes] = useState(String(data.config.poll_interval_minutes ?? DEFAULT_WAIT_MINUTES));
+  const validWait = waitMinutes.trim() !== "" && Number.isInteger(Number(waitMinutes)) && Number(waitMinutes) >= 1 && Number(waitMinutes) <= 60;
+  // Autosave the wait interval shortly after typing stops.
+  useEffect(() => {
+    const minutes = Number(waitMinutes);
+    if (!validWait || minutes === (data.config.poll_interval_minutes ?? DEFAULT_WAIT_MINUTES)) return;
+    const timer = setTimeout(() => void saveConfig({ ...data.config, poll_interval_minutes: minutes }), 500);
+    return () => clearTimeout(timer);
+  }, [waitMinutes]);
   const browse = async () => {
     const path = await open({
       directory: true,
@@ -1333,12 +1910,11 @@ function SettingsPage({
     <>
       <div className="page-heading">
         <div>
-          <div className="eyebrow">JUST THE WAY YOU LIKE IT</div>
           <h1>Settings</h1>
-          <p>Your account, files, and desktop preferences.</p>
         </div>
         <button onClick={setup}>Open setup guide</button>
       </div>
+      <div className="settings-cards">
       <Section title="TikTok connection">
         <div className="connection-row">
           <div className="avatar">
@@ -1350,7 +1926,6 @@ function SettingsPage({
                 ? "TikTok session connected"
                 : "Connect your TikTok account"}
             </strong>
-            <p>Sign in through Chrome. TikTok handles your password.</p>
           </div>
           <span className={`badge ${data.connected ? "downloaded" : ""}`}>
             {data.connected ? "Connected" : "Disconnected"}
@@ -1433,14 +2008,9 @@ function SettingsPage({
             again.
           </p>
         )}
-        <p className="hint">
-          To sign out, stop the archiver using the header and wait for its check
-          to finish.
-        </p>
       </Section>
       <Section
         title="Download folder"
-        description="Saved videos are grouped by creator, with Favorites in a separate folder."
       >
         <div className="folder-picker">
           <input
@@ -1471,192 +2041,61 @@ function SettingsPage({
           before changing it.
         </p>
       </Section>
+      <Section title="Wait between runs">
+        <form onSubmit={(event) => event.preventDefault()}>
+          <label className="field compact">
+            <span>Minutes between runs</span>
+            <input
+              aria-label="Minutes between runs"
+              type="number"
+              min="1"
+              max="60"
+              step="1"
+              value={waitMinutes}
+              onChange={(event) => setWaitMinutes(event.target.value)}
+              onBlur={() => {
+                if (!validWait) setWaitMinutes(String(data.config.poll_interval_minutes ?? 5));
+              }}
+            />
+          </label>
+          <div className="button-row">
+            <button
+              type="button"
+              disabled={Number(waitMinutes) === DEFAULT_WAIT_MINUTES}
+              onClick={() => setWaitMinutes(String(DEFAULT_WAIT_MINUTES))}
+            >
+              Restore default
+            </button>
+          </div>
+        </form>
+      </Section>
       <Section title="Desktop behavior">
         <Toggle
-          checked={startup}
-          onChange={setStartup}
+          checked={data.autostart}
+          onChange={(v) => void savePreferences(data.preferences, v)}
           label="Start with Windows"
           description="Launch quietly in the system tray when you sign in to Windows."
         />
         <Toggle
-          checked={prefs.close_to_tray}
-          onChange={(v) => setPrefs({ ...prefs, close_to_tray: v })}
+          checked={data.preferences.close_to_tray}
+          onChange={(v) => void savePreferences({ ...data.preferences, close_to_tray: v }, data.autostart)}
           label="Keep archiving when I close the window"
           description="The tray icon stays available. Choose Quit from its menu to exit."
         />
         <Toggle
-          checked={prefs.visible_browser}
-          onChange={(v) => setPrefs({ ...prefs, visible_browser: v })}
+          checked={data.preferences.visible_browser}
+          onChange={(v) => void savePreferences({ ...data.preferences, visible_browser: v }, data.autostart)}
           label="Show the browser while archiving"
           description="Useful for advanced troubleshooting. Changes take effect after the current check."
         />
-        <button
-          className="primary"
-          disabled={busy}
-          onClick={() => void savePreferences(prefs, startup)}
-        >
-          Save desktop preferences
-        </button>
+        <Toggle
+          checked={data.preferences.download_notifications ?? false}
+          onChange={(v) => void savePreferences({ ...data.preferences, download_notifications: v }, data.autostart)}
+          label="Download notifications"
+          description="Show a desktop notification when new videos finish downloading."
+        />
       </Section>
-      <Section title="About TikTok Archiver">
-        <p>
-          TikTok Archiver <AppVersion /> · Windows desktop
-        </p>
-        <p>
-          The app uses your local Chrome session for discovery and public
-          downloader services for video files. An optional Discord connection
-          sends enabled downloads to your selected channels.
-        </p>
-        <p className="hint">
-          Setup and saved sessions belong to this desktop app. Your existing
-          command-line or PM2 installation is separate.
-        </p>
-        <button onClick={() => void openLocation("data")}>
-          <FolderOpen size={16} />
-          Open app data
-        </button>
-      </Section>
-    </>
-  );
-}
-function Advanced({
-  data,
-  busy,
-  task,
-  action,
-  openLocation,
-}: Shared & { task: Task; action: Action; openLocation: OpenLocation }) {
-  const [tab, setTab] = useState("configuration");
-  const [ids, setIds] = useState("");
-  return (
-    <>
-      <div className="page-heading">
-        <div>
-          <div className="eyebrow">MORE CONTROL WHEN YOU NEED IT</div>
-          <h1>Advanced</h1>
-          <p>Download providers and targeted recovery.</p>
-        </div>
       </div>
-      <div className="tabs advanced-tabs">
-        {[
-          ["configuration", "Configuration"],
-          ["tools", "Recovery tools"],
-        ].map(([key, label]) => (
-          <button
-            key={key}
-            className={tab === key ? "selected" : ""}
-            onClick={() => {
-              setTab(key);
-            }}
-          >
-            {label}
-          </button>
-        ))}
-      </div>
-      {tab === "configuration" && (
-        <>
-          <Section title="Download providers">
-            <p>
-              Providers are tried in order. All valid MP4s are kept at their
-              supplied resolution.
-            </p>
-            <div className="button-row">
-              {["ttsave", "documentaves"].map((provider) => (
-                <label className="checkbox-label" key={provider}>
-                  <input
-                    type="checkbox"
-                    checked={data.config.download_providers.includes(provider)}
-                    onChange={(e) =>
-                      void task(() =>
-                        invoke("save_config", {
-                          value: {
-                            ...data.config,
-                            download_providers: e.target.checked
-                              ? [...data.config.download_providers, provider]
-                              : data.config.download_providers.filter(
-                                  (p) => p !== provider,
-                                ),
-                          },
-                        }),
-                      )
-                    }
-                  />
-                  {provider === "ttsave" ? "TTSave" : "Documentaves"}
-                </label>
-              ))}
-            </div>
-          </Section>
-        </>
-      )}
-      {tab === "tools" && (
-        <>
-          <Section
-            title="Targeted video recovery"
-            description="Enter discovered video IDs separated by spaces, commas, or new lines."
-          >
-            <textarea
-              className="ids-input"
-              aria-label="Video IDs"
-              placeholder="7000000000000000009"
-              value={ids}
-              onChange={(e) => setIds(e.target.value)}
-            />
-            <div className="button-row">
-              <button
-                className="primary"
-                disabled={busy || !ids.trim()}
-                onClick={() => void action("retry", idsFrom(ids))}
-              >
-                <RefreshCw size={16} />
-                Retry these downloads
-              </button>
-              <button
-                disabled={busy || !ids.trim()}
-                onClick={() =>
-                  void task(async () => {
-                    if (
-                      await confirm(
-                        "Remove only these Favorites discovery records? Their video files stay on disk, and TikTok can rediscover them on the next check.",
-                        { title: "Recheck Favorites", kind: "warning" },
-                      )
-                    )
-                      await invoke("engine_action", {
-                        action: "recheck-favorites",
-                        ids: idsFrom(ids),
-                      });
-                  }, "Favorites recheck queued.")
-                }
-              >
-                Recheck Favorites records
-              </button>
-            </div>
-            <p className="hint">
-              Recovery waits for the current check before using the browser.
-              Discord uploads retain their original one-attempt behavior.
-            </p>
-          </Section>
-          <Section title="Engine controls">
-            <div className="button-row">
-              <button
-                disabled={busy || !data.connected || data.stopping}
-                onClick={() => void action("restart")}
-              >
-                Restart archiver worker
-              </button>
-              <button disabled={busy} onClick={() => void openLocation("data")}>
-                Open app data
-              </button>
-              <button disabled={busy} onClick={() => void action("quit")}>
-                Quit after current check
-              </button>
-            </div>
-            <p className="hint">
-              Restarting affects this desktop worker only. It does not control
-              PM2.
-            </p>
-          </Section>
-        </>
-      )}
     </>
   );
 }
@@ -1709,10 +2148,8 @@ function Setup({
         <aside className="setup-sidebar">
           <img src={icon} alt="" />
           <h2>
-            A little setup.
-            <br />A lasting collection.
+            Set up TikTok Archiver
           </h2>
-          <p>Your favorite creators and videos, saved automatically.</p>
           <ol>
             {[
               "Welcome",
@@ -1730,7 +2167,6 @@ function Setup({
               </li>
             ))}
           </ol>
-          <small>LOCAL FILES. YOUR COLLECTION.</small>
         </aside>
         <div className="setup-body">
           {

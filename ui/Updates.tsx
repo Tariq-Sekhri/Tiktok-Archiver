@@ -1,4 +1,6 @@
 import { useEffect, useState, type MutableRefObject } from "react";
+import { createPortal } from "react-dom";
+import { RefreshCw } from "lucide-react";
 import { invoke, getVersion, confirm } from "./runtime";
 
 type UpdateStatus = {
@@ -10,10 +12,8 @@ type UpdateStatus = {
   error: string | null;
 };
 export default function Updates({
-  settings,
   flushRef,
 }: {
-  settings: boolean;
   flushRef: MutableRefObject<() => Promise<void>>;
 }) {
   const [status, setStatus] = useState<UpdateStatus>();
@@ -21,6 +21,7 @@ export default function Updates({
   const [working, setWorking] = useState(false);
   const [localError, setLocalError] = useState("");
   const [dismissed, setDismissed] = useState(false);
+  const [expanded, setExpanded] = useState(false);
   useEffect(() => {
     let active = true;
     void getVersion().then((v) => {
@@ -51,6 +52,7 @@ export default function Updates({
   const check = async () => {
     setLocalError("");
     setDismissed(false);
+    setExpanded(true);
     setWorking(true);
     try {
       setStatus(await invoke<UpdateStatus>("check_update"));
@@ -80,7 +82,6 @@ export default function Updates({
     }
   };
   const available = !!status?.version;
-  if (!settings && (!available || dismissed) && !running) return null;
   const text =
     status?.phase === "checking"
       ? "Checking for updates…"
@@ -96,56 +97,95 @@ export default function Updates({
                 ? `Version ${status?.version} is available.`
                 : "Updates are checked when the app opens. Installation is your choice.";
   return (
-    <div className={running ? "update-overlay" : ""}>
-      <section className="update-card" aria-live="polite">
-        <strong>App updates{version ? ` · ${version}` : ""}</strong>
-        <p>{text}</p>
-        {status?.notes && (
-          <details>
-            <summary>What’s new</summary>
-            <p className="update-notes">{status.notes}</p>
-          </details>
+    <>
+      <span className="sidebar-updates">
+        <span className="sidebar-version">{version ? `v${version}` : ""}</span>
+        <button
+          className="sidebar-update-check"
+          aria-label="Check for updates"
+          title={
+            status?.error ||
+            localError ||
+            (available
+              ? `Version ${status.version} available`
+              : "Check for updates")
+          }
+          disabled={running || status?.phase === "checking"}
+          onClick={() => void check()}
+        >
+          <RefreshCw
+            size={12}
+            className={running || status?.phase === "checking" ? "spin" : ""}
+          />
+        </button>
+      </span>
+      {(expanded || (available && !dismissed) || running) &&
+        createPortal(
+          <div
+            className={
+              ["downloading", "waiting", "installing"].includes(
+                status?.phase ?? "",
+              )
+                ? "update-overlay"
+                : "update-popover"
+            }
+          >
+            <section className="update-card" aria-live="polite">
+              <strong>App updates{version ? ` · ${version}` : ""}</strong>
+              <p>{text}</p>
+              {status?.notes && (
+                <details>
+                  <summary>What’s new</summary>
+                  <p className="update-notes">{status.notes}</p>
+                </details>
+              )}
+              {status?.phase === "downloading" && (
+                <>
+                  <progress
+                    value={status.total ? status.downloaded : undefined}
+                    max={status.total ?? undefined}
+                    aria-label="Update download"
+                  />
+                  <p>
+                    {(status.downloaded / 1048576).toFixed(1)} MB
+                    {status.total
+                      ? ` of ${(status.total / 1048576).toFixed(1)} MB`
+                      : ""}
+                  </p>
+                </>
+              )}
+              {(localError || status?.error) && (
+                <p className="warning-text" role="alert">
+                  {localError || status?.error}
+                </p>
+              )}
+              {!running && (
+                <div className="button-row">
+                  <button
+                    disabled={status?.phase === "checking"}
+                    onClick={() => void check()}
+                  >
+                    Check for updates
+                  </button>
+                  {available && (
+                    <button className="primary" onClick={() => void install()}>
+                      Install update
+                    </button>
+                  )}
+                  <button
+                    onClick={() => {
+                      setDismissed(true);
+                      setExpanded(false);
+                    }}
+                  >
+                    {available ? "Later" : "Close"}
+                  </button>
+                </div>
+              )}
+            </section>
+          </div>,
+          document.body,
         )}
-        {status?.phase === "downloading" && (
-          <>
-            <progress
-              value={status.total ? status.downloaded : undefined}
-              max={status.total ?? undefined}
-              aria-label="Update download"
-            />
-            <p>
-              {(status.downloaded / 1048576).toFixed(1)} MB
-              {status.total
-                ? ` of ${(status.total / 1048576).toFixed(1)} MB`
-                : ""}
-            </p>
-          </>
-        )}
-        {(localError || (settings && status?.error)) && (
-          <p className="warning-text" role="alert">
-            {localError || status?.error}
-          </p>
-        )}
-        {!running && (
-          <div className="button-row">
-            <button
-              disabled={status?.phase === "checking"}
-              onClick={() => void check()}
-            >
-              Check for updates
-            </button>
-            {available && (
-              <button className="primary" onClick={() => void install()}>
-                Install update
-              </button>
-            )}
-            {!settings && (
-              <button onClick={() => setDismissed(true)}>Later</button>
-            )}
-          </div>
-        )}
-        <p className="hint">Your videos, notes, and preferences stay saved.</p>
-      </section>
-    </div>
+    </>
   );
 }

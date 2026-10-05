@@ -3,7 +3,7 @@ use anyhow::{anyhow, bail, Context, Result};
 use archiver_engine::db::{
     atomic_write_text,
     config::Config,
-    video::{DownloadStatus, Video},
+    video::{mp4_dimensions, DownloadStatus, Video, VideoResolution},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -24,6 +24,7 @@ use tauri::{
 };
 use tauri_plugin_autostart::ManagerExt as AutostartExt;
 use tauri_plugin_opener::OpenerExt;
+use tauri_plugin_notification::NotificationExt;
 
 type GuiResult<T> = std::result::Result<T, String>;
 
@@ -61,6 +62,7 @@ pub struct Preferences {
     watcher_enabled: bool,
     close_to_tray: bool,
     visible_browser: bool,
+    download_notifications: bool,
 }
 impl Default for Preferences {
     fn default() -> Self {
@@ -69,6 +71,7 @@ impl Default for Preferences {
             watcher_enabled: false,
             close_to_tray: true,
             visible_browser: false,
+            download_notifications: false,
         }
     }
 }
@@ -92,6 +95,9 @@ struct Runtime {
     quitting: bool,
     updating: bool,
     phase: String,
+    next_run_at: Option<String>,
+    run_started_at: Option<String>,
+    run_durations: VecDeque<u64>,
     login_ready: bool,
     last_success: Option<String>,
     last_error: Option<String>,
@@ -110,6 +116,9 @@ impl Default for Runtime {
             quitting: false,
             updating: false,
             phase: "Ready when you are".into(),
+            next_run_at: None,
+            run_started_at: None,
+            run_durations: VecDeque::new(),
             login_ready: false,
             last_success: None,
             last_error: None,
@@ -125,6 +134,11 @@ pub struct Desktop {
     runtime: Mutex<Runtime>,
     write_lock: Mutex<()>,
     library: Mutex<Option<LibraryCache>>,
+    resolution_scan: Mutex<ResolutionScan>,
+}
+struct ResolutionScan {
+    last_scan: Option<Instant>,
+    cursor: usize,
 }
 struct LibraryCache {
     stamp: String,
@@ -138,6 +152,118 @@ fn read_json(path: &Path) -> Result<Value> {
         return Ok(json!({}));
     }
     Ok(serde_json::from_reader(fs::File::open(path)?)?)
+}
+// Desktop snapshots also run with the watcher stopped, so repair old local
+// records here in small batches instead of waiting for the next archive poll.
+fn scan_unknown_resolutions(state: &Desktop, cfg: &Config) -> Result<()> {
+    {
+        let mut scan = state.resolution_scan.lock().unwrap();
+        if scan.last_scan.is_some_and(|time| time.elapsed() < Duration::from_secs(30)) {
+            return Ok(());
+        }
+        if state.runtime.lock().unwrap().child.is_some() {
+            return Ok(());
+        }
+        let _write = state.write_lock.lock().unwrap();
+        if state.runtime.lock().unwrap().child.is_some() {
+            return Ok(());
+        }
+
+        let file_path = state.root.join("state/seen_videos.json");
+        let mut videos: HashMap<String, Vec<Video>> = serde_json::from_value(read_json(&file_path)?)?;
+        let mut targets: Vec<_> = videos
+            .values()
+            .flatten()
+            .filter(|video| video.download_status == DownloadStatus::Downloaded && video.resolution.is_none())
+            .map(|video| (video.id, video.username.clone(), video.is_fav))
+            .collect();
+        targets.sort_by_key(|(id, username, is_fav)| (*id, username.to_ascii_lowercase(), *is_fav));
+        if targets.is_empty() {
+            scan.cursor = 0;
+            scan.last_scan = Some(Instant::now());
+            return Ok(());
+        }
+
+        const BATCH_SIZE: usize = 16;
+        let start = scan.cursor % targets.len();
+        let mut changed = 0;
+        for offset in 0..BATCH_SIZE.min(targets.len()) {
+            let (id, username, is_fav) = &targets[(start + offset) % targets.len()];
+            let path = Path::new(&cfg.download_dir)
+                .join(if *is_fav { "favs" } else { username })
+                .join(format!("{id}.mp4"));
+            let Ok(Some((width, height))) = mp4_dimensions(&path) else { continue };
+            for video in videos.values_mut().flatten().filter(|video| video.id == *id && video.resolution.is_none()) {
+                video.resolution = Some(VideoResolution { width, height });
+                changed += 1;
+            }
+        }
+        scan.cursor = (start + BATCH_SIZE.min(targets.len())) % targets.len();
+        scan.last_scan = Some(Instant::now());
+        if changed > 0 {
+            atomic_write_text(&file_path, &serde_json::to_string_pretty(&videos)?)?;
+            archiver_engine::db::logger::Log::info(format!(
+                "Filled local resolution metadata for {changed} video record(s)"
+            ));
+        }
+    }
+    Ok(())
+}
+fn mp4_duration(path: &Path) -> Option<f64> {
+    fn box_at(file: &mut fs::File, offset: u64, end: u64) -> Option<([u8; 4], u64, u64)> {
+        use std::io::Read;
+        if offset.checked_add(8)? > end {
+            return None;
+        }
+        file.seek(SeekFrom::Start(offset)).ok()?;
+        let mut header = [0u8; 8];
+        file.read_exact(&mut header).ok()?;
+        let size32 = u32::from_be_bytes(header[..4].try_into().ok()?);
+        let mut header_size = 8u64;
+        let size = if size32 == 1 {
+            let mut extended = [0u8; 8];
+            file.read_exact(&mut extended).ok()?;
+            header_size = 16;
+            u64::from_be_bytes(extended)
+        } else if size32 == 0 {
+            end - offset
+        } else {
+            u64::from(size32)
+        };
+        (size >= header_size && offset.checked_add(size)? <= end)
+            .then_some((header[4..8].try_into().ok()?, offset + header_size, size - header_size))
+    }
+
+    let mut file = fs::File::open(path).ok()?;
+    let file_len = file.metadata().ok()?.len();
+    let mut offset = 0;
+    while let Some((kind, payload, length)) = box_at(&mut file, offset, file_len) {
+        if &kind == b"moov" {
+            let moov_end = payload.checked_add(length)?;
+            let mut child = payload;
+            while let Some((child_kind, data, data_len)) = box_at(&mut file, child, moov_end) {
+                if &child_kind == b"mvhd" && data_len >= 20 {
+                    file.seek(SeekFrom::Start(data)).ok()?;
+                    let mut header = [0u8; 32];
+                    file.read_exact(&mut header[..data_len.min(32) as usize]).ok()?;
+                    let (timescale, duration) = if header[0] == 1 && data_len >= 32 {
+                        (u32::from_be_bytes(header[20..24].try_into().ok()?) as f64,
+                         u64::from_be_bytes(header[24..32].try_into().ok()?) as f64)
+                    } else if header[0] == 0 && data_len >= 20 {
+                        (u32::from_be_bytes(header[12..16].try_into().ok()?) as f64,
+                         u32::from_be_bytes(header[16..20].try_into().ok()?) as f64)
+                    } else {
+                        return None;
+                    };
+                    return (timescale > 0.0).then_some(duration / timescale);
+                }
+                child = data.checked_add(data_len)?;
+            }
+            return None;
+        }
+        offset = payload.checked_add(length)?;
+    }
+    None
 }
 fn config(root: &Path) -> Result<Config> {
     Ok(serde_yaml::from_reader(fs::File::open(
@@ -200,6 +326,28 @@ fn validate_config(mut value: Config) -> Result<Config> {
         .into_iter()
         .filter(|a| seen.insert(a.trim_end_matches(":false").to_lowercase()))
         .collect();
+    let mut schedule_names = std::collections::HashSet::new();
+    for schedule in &mut value.tracking_schedules {
+        schedule.name = schedule.name.trim().to_string();
+        if schedule.id.is_empty() || schedule.id == "normal" {
+            bail!("Schedule id is invalid");
+        }
+        if schedule.name.is_empty() || schedule.name.len() > 40 {
+            bail!("Give each schedule a name up to 40 characters");
+        }
+        if schedule.name.eq_ignore_ascii_case("normal") || !schedule_names.insert(schedule.name.to_lowercase()) {
+            bail!("Schedule \"{}\" already exists", schedule.name);
+        }
+        if !(1..=525_600).contains(&schedule.interval_minutes) {
+            bail!("Schedule \"{}\" must check between every minute and once a year", schedule.name);
+        }
+    }
+    // Removed creators, deleted schedules, and Normal need no assignment entry.
+    let accounts = value.accounts.iter().map(|a| a.trim_end_matches(":false")).collect::<Vec<_>>();
+    let schedules = &value.tracking_schedules;
+    value.creator_schedules.retain(|creator, id| {
+        accounts.contains(&creator.as_str()) && schedules.iter().any(|s| &s.id == id)
+    });
     let root = Path::new(&value.download_dir);
     if !root.is_absolute() {
         bail!("Choose an absolute download folder using Browse");
@@ -237,10 +385,28 @@ fn log_line(app: &AppHandle, line: String) {
     let state = app.state::<Desktop>();
     let mut runtime = state.runtime.lock().unwrap();
     if line.contains("poll cycle starting") {
+        runtime.next_run_at = None;
+        runtime.run_started_at = Some(chrono::Utc::now().to_rfc3339());
         runtime.phase = "Checking for new videos".into();
     }
+    // Use measured cycle durations for the desktop estimate, excluding cooldowns.
+    if let Some(duration) = cycle_duration_ms(&line) {
+        runtime.run_durations.push_back(duration);
+        if runtime.run_durations.len() > 20 {
+            runtime.run_durations.pop_front();
+        }
+        runtime.run_started_at = None;
+    }
+    // The worker reports its real cooldown, including short error retry delays.
+    if let Some((_, deadline)) = line.split_once("poll cooldown until: ") {
+        if chrono::DateTime::parse_from_rfc3339(deadline.trim()).is_ok() {
+            runtime.next_run_at = Some(deadline.trim().into());
+            runtime.run_started_at = None;
+            runtime.phase = "Waiting".into();
+        }
+    }
     if line.contains("poll cycle succeeded:") {
-        runtime.phase = "Up to date · next check in about 5 minutes".into();
+        runtime.phase = "Up to date".into();
         runtime.last_success = Some(chrono::Local::now().to_rfc3339());
         runtime.failures = 0;
     }
@@ -325,10 +491,13 @@ fn start_child(app: &AppHandle, runtime: &mut Runtime, job: Job) -> Result<()> {
         "login" => "Opening TikTok sign-in in Chrome",
         "retry" => "Retrying selected videos",
         "recheck-favorites" => "Resetting selected Favorites records",
+        "download-link" => "Downloading video",
         _ => "Starting the archiver",
     }
     .into();
     runtime.mode = job.mode;
+    runtime.next_run_at = None;
+    runtime.run_started_at = None;
     runtime.child = Some(child);
     runtime.stopping = false;
     runtime.login_ready = false;
@@ -347,6 +516,23 @@ fn request_stop(state: &Desktop, runtime: &mut Runtime) -> Result<()> {
         runtime.phase = "Finishing current check before continuing".into();
     }
     Ok(())
+}
+/// Accepts a bare video ID or a full `tiktok.com/@user/video/<id>` link.
+/// The username is only known from a link.
+fn parse_video_input(input: &str) -> Option<(Option<String>, i64)> {
+    let input = input.trim();
+    if let Ok(id) = input.parse::<i64>() {
+        return (id > 0).then_some((None, id));
+    }
+    let path = input.split(['?', '#']).next()?;
+    let (_, rest) = path.split_once("/@")?;
+    let mut parts = rest.split('/');
+    let username = parts.next().filter(|name| !name.is_empty())?.to_lowercase();
+    if parts.next()? != "video" {
+        return None;
+    }
+    let id = parts.next()?.parse::<i64>().ok().filter(|id| *id > 0)?;
+    Some((Some(username), id))
 }
 fn queue_job(state: &Desktop, runtime: &mut Runtime, job: Job) -> Result<()> {
     if runtime.pending.is_some() {
@@ -379,6 +565,11 @@ async fn snapshot(app: AppHandle) -> GuiResult<Value> {
 fn snapshot_data(app: &AppHandle, state: &Desktop) -> GuiResult<Value> {
     gui((|| {
         let cfg = config(&state.root)?;
+        if let Err(error) = scan_unknown_resolutions(state, &cfg) {
+            archiver_engine::db::logger::Log::error(format!(
+                "local resolution scan failed: {error:#}"
+            ));
+        }
         let prefs = state.prefs.lock().unwrap().clone();
         let metadata = fs::metadata(state.root.join("state/seen_videos.json")).ok();
         let stamp = format!(
@@ -418,7 +609,7 @@ fn snapshot_data(app: &AppHandle, state: &Desktop) -> GuiResult<Value> {
                         DownloadStatus::NotDownloaded => "pending",
                         DownloadStatus::DownloadFailed(_) => "failed",
                     };
-                    videos.push(json!({ "id": video.id.to_string(), "creator": video.username, "source": source, "favorite": video.is_fav, "url": video.url, "status": status, "resolution": video.resolution, "downloaded_at": video.download_date.map(|d| d.to_string()), "path": path, "bytes": size, "available": video.source_available }));
+                    videos.push(json!({ "id": video.id.to_string(), "creator": video.username, "source": source, "favorite": video.is_fav, "url": video.url, "status": status, "resolution": video.resolution, "duration": mp4_duration(&path), "downloaded_at": video.download_date.map(|d| d.to_string()), "path": path, "bytes": size, "available": video.source_available }));
                 }
             }
             let mut videos = crate::library::deduplicate_videos(videos);
@@ -442,7 +633,11 @@ fn snapshot_data(app: &AppHandle, state: &Desktop) -> GuiResult<Value> {
         Ok(
             json!({ "config": cfg, "preferences": prefs, "autostart": app.autolaunch().is_enabled().map_err(|e| anyhow!(e.to_string()))?, "connected": has_session(&state.root), "chrome_available": chrome_available(), "data_dir": state.root, "videos": videos, "total_bytes": total_bytes,
         "worker_running": runtime.child.is_some(), "worker_mode": runtime.mode, "pending_mode": runtime.pending.as_ref().map(|j| &j.mode), "stopping": runtime.stopping, "phase": runtime.phase, "login_ready": runtime.login_ready, "last_success": runtime.last_success, "last_error": runtime.last_error,
-        "paused": !archiver_engine::db::tray_state::polling_enabled(), "activity": runtime.activity, "uploads": read_json(&state.root.join("state/discord_uploads.json"))?, "health": read_json(&state.root.join("state/poll_health.json"))? }),
+        "next_run_at": runtime.next_run_at, "quitting": runtime.quitting,
+        "run_started_at": runtime.run_started_at,
+        "last_run_seconds": runtime.run_durations.back().map(|ms| *ms as f64 / 1000.0),
+        "avg_run_seconds": if runtime.run_durations.is_empty() { None } else { Some(runtime.run_durations.iter().map(|&ms| ms as f64).sum::<f64>() / runtime.run_durations.len() as f64 / 1000.0) },
+        "paused": !archiver_engine::db::tray_state::polling_enabled(), "activity": runtime.activity, "uploads": read_json(&state.root.join("state/discord_uploads.json"))?, "health": read_json(&state.root.join("state/poll_health.json"))?, "creator_checks": read_json(&state.root.join("state/creator_checks.json"))? }),
         )
     })())
 }
@@ -648,6 +843,23 @@ fn engine_action(
                 }
                 queue_job(&state, &mut runtime, Job { mode: action, ids })?;
             }
+            "download-video" => {
+                let input = ids.first().map(String::as_str).unwrap_or_default();
+                let (username, id) = parse_video_input(input)
+                    .ok_or_else(|| anyhow!("Paste a TikTok video link or video ID"))?;
+                let records: HashMap<String, Vec<Video>> =
+                    serde_json::from_value(read_json(&state.root.join("state/seen_videos.json"))?)?;
+                let job = if records.values().flatten().any(|video| video.id == id) {
+                    // Known videos take the existing targeted retry path.
+                    Job { mode: "retry".into(), ids: vec![id.to_string()] }
+                } else {
+                    let username = username.ok_or_else(|| {
+                        anyhow!("This video isn't in your archive yet. Paste its full TikTok link")
+                    })?;
+                    Job { mode: "download-link".into(), ids: vec![username, id.to_string()] }
+                };
+                queue_job(&state, &mut runtime, job)?;
+            }
             "quit" => {
                 runtime.quitting = true;
                 runtime.wanted_watch = false;
@@ -849,6 +1061,29 @@ fn tail(path: &Path, limit: u64) -> Result<String> {
     Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
+fn cycle_duration_ms(line: &str) -> Option<u64> {
+    if !line.contains("poll cycle succeeded:") && !line.contains("poll cycle finished with") {
+        return None;
+    }
+    line.split_once("elapsed_ms=")?.1.split_whitespace().next()?.parse().ok()
+}
+
+fn recent_run_durations(root: &Path) -> VecDeque<u64> {
+    // Reuse bounded support logs so Avg Run remains useful after restarting the desktop.
+    let mut durations = VecDeque::new();
+    for name in ["archiver.previous.log", "archiver.log"] {
+        if let Ok(contents) = tail(&root.join("state").join(name), 64 * 1024) {
+            for duration in contents.lines().filter_map(cycle_duration_ms) {
+                durations.push_back(duration);
+                if durations.len() > 20 {
+                    durations.pop_front();
+                }
+            }
+        }
+    }
+    durations
+}
+
 fn last_successful_check(root: &Path) -> Option<String> {
     // Restore header status after a desktop restart from the bounded support
     // logs, so installing a build does not erase the last successful check.
@@ -871,6 +1106,33 @@ fn last_successful_check(root: &Path) -> Option<String> {
     None
 }
 
+#[cfg(test)]
+mod schedule_tests {
+    use super::*;
+
+    #[test]
+    fn custom_schedules_save_and_stale_assignments_fall_back_to_normal() {
+        let value = json!({
+            "accounts": ["alice", "bob:false"], "download_dir": std::env::temp_dir(),
+            "tracking_schedules": [{"id": "w", "name": " Weekly ", "interval_minutes": 10080}],
+            "creator_schedules": {"alice": "w", "bob": "w", "gone": "w", "alice2": "deleted"}
+        });
+        let config = validate_config(serde_json::from_value(value).unwrap()).unwrap();
+        let saved: Config = serde_yaml::from_str(&serde_yaml::to_string(&config).unwrap()).unwrap();
+        assert_eq!(saved.tracking_schedules[0].name, "Weekly");
+        assert_eq!(saved.creator_interval_minutes("alice"), Some(10080));
+        assert_eq!(saved.creator_schedules.len(), 2);
+    }
+
+    #[test]
+    fn normal_is_reserved() {
+        let value = json!({
+            "accounts": [], "download_dir": std::env::temp_dir(),
+            "tracking_schedules": [{"id": "x", "name": "normal", "interval_minutes": 5}]
+        });
+        assert!(validate_config(serde_json::from_value(value).unwrap()).is_err());
+    }
+}
 #[cfg(test)]
 mod header_status_tests {
     use super::*;
@@ -946,9 +1208,32 @@ fn export_diagnostics(state: State<Desktop>, path: String) -> GuiResult<()> {
 }
 
 fn supervise(app: AppHandle) {
+    // Existing download counters change only after completed downloads. Start
+    // with their current values so opening the desktop never replays old alerts.
+    let mut download_counts = archiver_engine::db::tray_state::snapshot().unread_by_username;
+    let mut notification_check = Instant::now();
     loop {
         thread::sleep(Duration::from_millis(500));
         let state = app.state::<Desktop>();
+        if notification_check.elapsed() >= Duration::from_secs(2) {
+            let current = archiver_engine::db::tray_state::snapshot().unread_by_username;
+            let downloads: Vec<_> = current.iter().filter_map(|(username, count)| {
+                let added = count.saturating_sub(*download_counts.get(username).unwrap_or(&0));
+                (added > 0).then_some((username, added))
+            }).collect();
+            if state.prefs.lock().unwrap().download_notifications && !downloads.is_empty() {
+                let body = downloads.iter().map(|(username, count)| {
+                    let source = if username.as_str() == "fav" { "My Favorites".to_owned() } else { format!("@{username}") };
+                    format!("{source}: {count} new video{}", if *count == 1 { "" } else { "s" })
+                }).collect::<Vec<_>>().join("\n");
+                if let Err(error) = app.notification().builder().title("Downloads complete").body(body).show() {
+                    archiver_engine::db::logger::Log::error(format!("Download notification failed: {error}"));
+                }
+            }
+            // Also advance the baseline while notifications are switched off.
+            download_counts = current;
+            notification_check = Instant::now();
+        }
         let mut runtime = state.runtime.lock().unwrap();
         let finished = runtime
             .child
@@ -964,6 +1249,8 @@ fn supervise(app: AppHandle) {
             let mode = runtime.mode.clone();
             let stopped = runtime.stopping;
             runtime.child = None;
+            runtime.next_run_at = None;
+            runtime.run_started_at = None;
             runtime.mode.clear();
             runtime.stopping = false;
             runtime.login_ready = false;
@@ -1068,6 +1355,7 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
+        .plugin(tauri_plugin_notification::init())
         .manage(crate::updates::Updates::default())
         .setup(|app| {
             let root = if cfg!(debug_assertions) { app.path().app_local_data_dir()?.join("development") } else { app.path().app_local_data_dir()? };
@@ -1081,10 +1369,10 @@ pub fn run() {
                 atomic_write_text(&path, &serde_yaml::to_string(&cfg)?)?;
             }
             let prefs: Preferences = if root.join("desktop.json").exists() { serde_json::from_reader(fs::File::open(root.join("desktop.json"))?)? } else { Preferences::default() };
-            let mut runtime = Runtime::default(); runtime.last_success = last_successful_check(&root); runtime.wanted_watch = prefs.setup_complete && prefs.watcher_enabled && has_session(&root);
+            let mut runtime = Runtime::default(); runtime.last_success = last_successful_check(&root); runtime.run_durations = recent_run_durations(&root); runtime.wanted_watch = prefs.setup_complete && prefs.watcher_enabled && has_session(&root);
             app.asset_protocol_scope().allow_directory(config(&root)?.download_dir, true)?;
             let show = !std::env::args().any(|s| s == "--background") || !prefs.setup_complete;
-            app.manage(Desktop { root, prefs: Mutex::new(prefs), runtime: Mutex::new(runtime), write_lock: Mutex::new(()), library: Mutex::new(None) });
+            app.manage(Desktop { root, prefs: Mutex::new(prefs), runtime: Mutex::new(runtime), write_lock: Mutex::new(()), library: Mutex::new(None), resolution_scan: Mutex::new(ResolutionScan { last_scan: None, cursor: 0 }) });
             if std::env::args().any(|arg| arg == "--browser-dev") {
                 crate::browser_dev::start(app.handle().clone(), &app.state::<Desktop>().root)?;
             }
@@ -1117,4 +1405,21 @@ pub fn run() {
     builder
         .run(tauri::generate_context!())
         .expect("Could not launch TikTok Archiver");
+}
+
+#[cfg(test)]
+mod video_input_tests {
+    use super::*;
+
+    #[test]
+    fn parses_links_and_bare_ids() {
+        assert_eq!(parse_video_input(" 7000000000000000009 "), Some((None, 7000000000000000009)));
+        assert_eq!(
+            parse_video_input("https://www.tiktok.com/@Some.User/video/7000000000000000009?is_from_webapp=1"),
+            Some((Some("some.user".into()), 7000000000000000009))
+        );
+        assert_eq!(parse_video_input("https://www.tiktok.com/@user/photo/123"), None);
+        assert_eq!(parse_video_input("https://vm.tiktok.com/ZMabc/"), None);
+        assert_eq!(parse_video_input(""), None);
+    }
 }

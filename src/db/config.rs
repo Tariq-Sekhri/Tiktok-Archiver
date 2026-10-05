@@ -14,6 +14,9 @@ pub struct Config {
     pub download_fav: bool,
     #[serde(default = "default_poll_accounts")]
     pub poll_accounts: bool,
+    // Desktop-configured delay between runs; old configurations keep five minutes.
+    #[serde(default = "default_poll_interval_minutes", deserialize_with = "deserialize_poll_interval_minutes")]
+    pub poll_interval_minutes: u16,
     /// Public downloader routes, tried in order. SnapTik is intentionally not
     /// included: it frequently returns a low-resolution variant.
     #[serde(default = "default_download_providers")]
@@ -27,6 +30,20 @@ pub struct Config {
     pub discord_source_enabled: HashMap<String, bool>,
     #[serde(default = "default_discord_max_upload_bytes")]
     pub discord_max_upload_bytes: u64,
+    // Desktop custom check schedules. The built-in Normal schedule is implicit
+    // (every run), so existing configs and unassigned creators keep today's behavior.
+    #[serde(default)]
+    pub tracking_schedules: Vec<TrackingSchedule>,
+    /// Creator username -> custom schedule id. Missing entries use Normal.
+    #[serde(default)]
+    pub creator_schedules: HashMap<String, String>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct TrackingSchedule {
+    pub id: String,
+    pub name: String,
+    pub interval_minutes: u32,
 }
 
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -46,6 +63,16 @@ impl Config {
             .get(source)
             .copied()
             .unwrap_or(true)
+    }
+
+    /// Minimum minutes between checks for a creator, or None for Normal
+    /// (checked every run). Unknown schedule ids fall back to Normal.
+    pub fn creator_interval_minutes(&self, username: &str) -> Option<u32> {
+        let id = self.creator_schedules.get(username)?;
+        self.tracking_schedules
+            .iter()
+            .find(|schedule| &schedule.id == id)
+            .map(|schedule| schedule.interval_minutes)
     }
 }
 
@@ -84,6 +111,54 @@ fn default_discord_max_upload_bytes() -> u64 {
 
 fn default_poll_accounts() -> bool {
     true
+}
+
+fn default_poll_interval_minutes() -> u16 {
+    5
+}
+
+#[cfg(test)]
+mod interval_tests {
+    use super::Config;
+
+    #[test]
+    fn existing_configs_default_to_five_minutes_and_edits_round_trip() {
+        let mut config: Config = serde_json::from_str(r#"{"accounts":[],"download_dir":"downloads"}"#).unwrap();
+        assert_eq!(config.poll_interval_minutes, 5);
+        config.poll_interval_minutes = 10;
+        let saved = serde_yaml::to_string(&config).unwrap();
+        assert_eq!(serde_yaml::from_str::<Config>(&saved).unwrap().poll_interval_minutes, 10);
+    }
+
+    #[test]
+    fn creators_without_a_known_custom_schedule_use_normal() {
+        let config: Config = serde_json::from_value(serde_json::json!({
+            "accounts": ["a", "b", "c"],
+            "download_dir": "downloads",
+            "tracking_schedules": [{"id": "weekly", "name": "Weekly", "interval_minutes": 10080}],
+            "creator_schedules": {"a": "weekly", "b": "deleted"}
+        }))
+        .unwrap();
+        assert_eq!(config.creator_interval_minutes("a"), Some(10080));
+        assert_eq!(config.creator_interval_minutes("b"), None);
+        assert_eq!(config.creator_interval_minutes("c"), None);
+    }
+
+    #[test]
+    fn invalid_intervals_are_rejected_before_the_worker_runs() {
+        for minutes in [0, 61, 65535] {
+            let value = serde_json::json!({"accounts":[],"download_dir":"downloads","poll_interval_minutes":minutes});
+            assert!(serde_json::from_value::<Config>(value).is_err());
+        }
+    }
+}
+
+fn deserialize_poll_interval_minutes<'de, D: serde::Deserializer<'de>>(deserializer: D) -> std::result::Result<u16, D::Error> {
+    let minutes = u16::deserialize(deserializer)?;
+    if !(1..=60).contains(&minutes) {
+        return Err(serde::de::Error::custom("Wait between runs must be between 1 and 60 minutes"));
+    }
+    Ok(minutes)
 }
 
 fn default_download_providers() -> Vec<String> {

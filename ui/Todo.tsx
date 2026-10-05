@@ -71,9 +71,7 @@ export default function Todo({
     <>
       <div className="page-heading">
         <div>
-          <div className="eyebrow">A PLACE FOR YOUR NEXT IDEA</div>
           <h1>Todo & notes</h1>
-          <p>Your own scratchpad. Write freely, just like in Time Tracker.</p>
         </div>
         <span className="pill" role="status">
           {status === "Saved to disk" ? (
@@ -101,7 +99,6 @@ export default function Todo({
           <div>
             <FileText size={17} />
             <span>Personal notes</span>
-            <small>Autosaves as you type</small>
           </div>
           <button
             disabled={!loaded || status === "Saved to disk"}
@@ -113,7 +110,6 @@ export default function Todo({
         <textarea
           className="notes-editor"
           aria-label="Todo notes"
-          placeholder={"* High\n  * your next idea\n* low\n* not planned"}
           value={text}
           disabled={!loaded}
           spellCheck={false}

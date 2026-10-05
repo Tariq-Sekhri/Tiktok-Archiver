@@ -11,7 +11,7 @@ use crate::{
             handle_poll_cycle_errors, is_tiktok_slow_down_error, maybe_critical_fail_on_poll_error,
         },
         tray_state::polling_enabled,
-        video::load_all,
+        video::{load_all, save_all, Video},
     },
     download::{download_pending_for_source, download_selected, pending_profile_sources},
 };
@@ -208,6 +208,13 @@ async fn main_loop(usernames: Vec<String>, config: Config) -> Result<(), Vec<Str
                     username,
                     user_start.elapsed().as_millis()
                 ));
+                // Desktop custom schedules measure from the last successful
+                // check; failed checks are retried next run as before.
+                if profile_ready && std::env::var_os("TTA_DESKTOP_CONTROL").is_some() {
+                    if let Err(e) = crate::db::creator_checks::record_check(username) {
+                        Log::error(format!("@{username} check time not saved: {e:#}"));
+                    }
+                }
                 if profile_ready {
                     Log::console(format!("Downloading @{username}"));
                     if let Err(e) = download_pending_for_source(&mut seen, username) {
@@ -308,6 +315,16 @@ async fn main_loop(usernames: Vec<String>, config: Config) -> Result<(), Vec<Str
     }
 }
 
+async fn poll_cooldown(wait_secs: u16, level: LogLevel) {
+    // Desktop needs the actual scheduling deadline for its live runner countdown.
+    // Report only between-cycle waits; discovery delays and legacy polling stay unchanged.
+    if std::env::var_os("TTA_DESKTOP_CONTROL").is_some() {
+        let deadline = chrono::Utc::now() + chrono::Duration::seconds(i64::from(wait_secs));
+        Log::info(format!("poll cooldown until: {}", deadline.to_rfc3339()));
+    }
+    timeout(wait_secs, level).await;
+}
+
 pub async fn default_loop() {
     loop {
         // Finish the active cycle before yielding the browser to a GUI operation.
@@ -332,7 +349,7 @@ pub async fn default_loop() {
                 let detail = format!("config failed to load: {:#}", e);
                 Log::error(detail.clone());
                 maybe_critical_fail_on_poll_error(&detail);
-                timeout(5u16, LogLevel::Error).await;
+                poll_cooldown(5u16, LogLevel::Error).await;
                 continue;
             }
         };
@@ -343,11 +360,27 @@ pub async fn default_loop() {
                     let detail = format!("failed to load accounts: {:#}", e);
                     Log::error(detail.clone());
                     maybe_critical_fail_on_poll_error(&detail);
-                    timeout(5, LogLevel::Error).await;
+                    poll_cooldown(5, LogLevel::Error).await;
                     continue;
                 }
             };
             let mut accounts = accounts;
+            // Desktop custom schedules: skip creators checked more recently
+            // than their schedule allows. Normal creators (and every legacy
+            // config, which has no schedules) are still checked every run.
+            if !config.tracking_schedules.is_empty() {
+                let checks = crate::db::creator_checks::load_checks();
+                let now = chrono::Utc::now();
+                accounts.retain(|username| {
+                    let due = config.creator_interval_minutes(username).is_none_or(|minutes| {
+                        crate::db::creator_checks::is_due(&checks, username, minutes, now)
+                    });
+                    if !due {
+                        Log::dev(format!("@{username} skipped: custom schedule not due"));
+                    }
+                    due
+                });
+            }
             accounts.shuffle(&mut rand::rng());
             Log::dev(format!(
                 "poll account order: {}",
@@ -363,6 +396,7 @@ pub async fn default_loop() {
             Vec::new()
         };
         let mut restart_browser_now = false;
+        let wait_minutes = config.poll_interval_minutes;
         match main_loop(accounts, config).await {
             Ok(()) => {
                 handle_poll_cycle_errors(&[]);
@@ -387,8 +421,15 @@ pub async fn default_loop() {
             }
         }
         Log::dev_timing("poll_cycle", cycle_start);
-        timeout(
-            if restart_browser_now { 0 } else { 5 * 60 },
+        // Desktop wait settings affect the next cooldown, including edits made
+        // during this run. Preserve legacy waits and immediate browser recovery.
+        let wait_seconds = if std::env::var_os("TTA_DESKTOP_CONTROL").is_some() {
+            load_config().map(|config| config.poll_interval_minutes).unwrap_or(wait_minutes) * 60
+        } else {
+            5 * 60
+        };
+        poll_cooldown(
+            if restart_browser_now { 0 } else { wait_seconds },
             LogLevel::Console,
         )
         .await;
@@ -399,4 +440,21 @@ pub fn retry_videos(ids: &[i64]) -> Result<()> {
     let mut seen = load_all()?;
     Log::console(format!("Targeted SnapTik retry: {} video(s)", ids.len()));
     download_selected(&mut seen, ids)
+}
+
+/// Desktop single-video downloader: records a pasted link the archive has not
+/// discovered yet under its creator, then reuses the targeted retry path so
+/// downloads, providers, and file layout stay identical to discovered videos.
+pub fn download_link(username: &str, id: i64) -> Result<()> {
+    let mut seen = load_all()?;
+    if !seen.values().flatten().any(|video| video.id == id) {
+        seen.entry(username.to_string()).or_default().push(Video::new(
+            format!("https://www.tiktok.com/@{}/video/{}", username, id),
+            id,
+            username.to_string(),
+        ));
+        save_all(&seen)?;
+    }
+    Log::console(format!("Single video download: @{username} {id}"));
+    download_selected(&mut seen, &[id])
 }

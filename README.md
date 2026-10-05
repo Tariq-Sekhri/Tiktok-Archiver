@@ -54,7 +54,8 @@ uses explicit IPv4 loopback, so an IPv6 `localhost` resolution cannot break it.
 Local browser access keeps working independently of Tailscale.
 
 The listener binds only to IPv4 loopback. Remote access requires Tailscale Serve's
-authenticated user identity header, and browser requests must use the same origin.
+authenticated user identity header. Links from other apps can open the UI;
+archive data and settings requests must use the same origin.
 Access follows your tailnet permissions; people with access can manage this archive.
 No public Funnel endpoint is configured. Serve's background mapping survives
 restarts; disable only this listener with `tailscale serve --https=8443 off`.

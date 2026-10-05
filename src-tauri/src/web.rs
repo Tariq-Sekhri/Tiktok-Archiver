@@ -93,12 +93,31 @@ fn error(request: Request, status: u16, message: &str) {
     json_response(request, status, json!({ "error": message }));
 }
 
+fn entry_navigation(method: &Method, target: &str, mode: Option<&str>, dest: Option<&str>) -> bool {
+    // Links opened from chat or another app are cross-site navigations. Serve
+    // the public UI entrypoint, then require same-origin access to archive data.
+    method == &Method::Get
+        && matches!(target.split('?').next(), Some("/" | "/index.html"))
+        && mode == Some("navigate")
+        && dest == Some("document")
+}
+
 fn serve(mut request: Request, app: &AppHandle, library: &Mutex<Library>) {
+    let navigation = entry_navigation(
+        request.method(),
+        request.url(),
+        header(&request, "Sec-Fetch-Mode"),
+        header(&request, "Sec-Fetch-Dest"),
+    );
     if !authorized(
         header(&request, "Host").unwrap_or_default(),
         header(&request, "Origin"),
         header(&request, "Tailscale-User-Login"),
-        header(&request, "Sec-Fetch-Site"),
+        if navigation {
+            None
+        } else {
+            header(&request, "Sec-Fetch-Site")
+        },
     ) {
         return error(
             request,
@@ -272,6 +291,48 @@ fn byte_range(value: Option<&str>, size: u64) -> Result<(u64, u64), ()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn links_from_other_apps_allow_only_top_level_ui_navigation() {
+        for target in ["/", "/?page=creators", "/index.html"] {
+            assert!(entry_navigation(
+                &Method::Get,
+                target,
+                Some("navigate"),
+                Some("document")
+            ));
+        }
+        assert!(!entry_navigation(
+            &Method::Post,
+            "/",
+            Some("navigate"),
+            Some("document")
+        ));
+        assert!(!entry_navigation(
+            &Method::Get,
+            "/__preview/invoke",
+            Some("navigate"),
+            Some("document")
+        ));
+        assert!(!entry_navigation(
+            &Method::Get,
+            "/__preview/media?path=video",
+            Some("navigate"),
+            Some("document")
+        ));
+        assert!(!entry_navigation(
+            &Method::Get,
+            "/",
+            Some("navigate"),
+            Some("iframe")
+        ));
+        assert!(!entry_navigation(
+            &Method::Get,
+            "/",
+            Some("cors"),
+            Some("document")
+        ));
+    }
 
     #[test]
     fn local_and_tailscale_origins_work_without_cross_site_or_rebinding_access() {

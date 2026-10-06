@@ -384,9 +384,13 @@ fn validate_config(mut value: Config) -> Result<Config> {
     }
     Ok(value)
 }
-fn log_line(app: &AppHandle, line: String) {
+fn log_line(app: &AppHandle, worker_pid: u32, line: String) {
     let state = app.state::<Desktop>();
     let mut runtime = state.runtime.lock().unwrap();
+    // Discard buffered output from an interrupted worker after Pause/Restart.
+    if runtime.child.as_ref().is_none_or(|child| child.id() != worker_pid) {
+        return;
+    }
     if line.contains("poll cycle starting") {
         runtime.next_run_at = None;
         runtime.run_started_at = Some(chrono::Utc::now().to_rfc3339());
@@ -483,6 +487,7 @@ fn start_child(app: &AppHandle, runtime: &mut Runtime, job: Job) -> Result<()> {
         Box::new(child.stdout.take().unwrap()),
         Box::new(child.stderr.take().unwrap()),
     ];
+    let worker_pid = child.id();
     for stream in streams {
         let handle = app.clone();
         thread::spawn(move || {
@@ -490,7 +495,7 @@ fn start_child(app: &AppHandle, runtime: &mut Runtime, job: Job) -> Result<()> {
                 .lines()
                 .map_while(std::result::Result::ok)
             {
-                log_line(&handle, line);
+                log_line(&handle, worker_pid, line);
             }
         });
     }
@@ -522,6 +527,39 @@ fn request_stop(state: &Desktop, runtime: &mut Runtime) -> Result<()> {
         runtime.stopping = true;
         runtime.phase = "Finishing current check before continuing".into();
     }
+    Ok(())
+}
+// User controls interrupt desktop work immediately. Terminate only this owned
+// worker tree, including its Chrome/downloader children; personal browsers and
+// the legacy PM2 app are outside that tree. Completed records stay persisted.
+fn interrupt_worker(runtime: &mut Runtime) -> Result<()> {
+    if let Some(child) = runtime.child.as_mut() {
+        if child.try_wait()?.is_none() {
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                let output = Command::new("taskkill.exe")
+                    .args(["/PID", &child.id().to_string(), "/T", "/F"])
+                    .creation_flags(0x08000000)
+                    .output()
+                    .context("Could not interrupt the archiver worker")?;
+                if !output.status.success() && child.try_wait()?.is_none() {
+                    bail!("Could not interrupt the archiver worker: {}", String::from_utf8_lossy(&output.stderr).trim());
+                }
+            }
+            #[cfg(not(windows))]
+            child.kill().context("Could not interrupt the archiver worker")?;
+            child.wait().context("Could not reap the interrupted worker")?;
+        }
+    }
+    runtime.child = None;
+    runtime.mode.clear();
+    runtime.pending = None;
+    runtime.stopping = false;
+    runtime.login_ready = false;
+    runtime.next_run_at = None;
+    runtime.run_started_at = None;
+    runtime.restart_at = None;
     Ok(())
 }
 /// Accepts a bare video ID or a full `tiktok.com/@user/video/<id>` link.
@@ -750,7 +788,7 @@ fn engine_action(
         let _guard = state.write_lock.lock().unwrap();
         let persist_watcher_state = matches!(
             action.as_str(),
-            "start" | "resume" | "check" | "restart" | "stop"
+            "start" | "resume" | "check" | "restart" | "stop" | "pause"
         );
         let mut runtime = state.runtime.lock().unwrap();
         if runtime.updating {
@@ -769,7 +807,9 @@ fn engine_action(
             }
             "pause" => {
                 archiver_engine::db::tray_state::set_polling_enabled(false)?;
-                runtime.phase = "Paused · current check can finish".into();
+                runtime.wanted_watch = false;
+                interrupt_worker(&mut runtime)?;
+                runtime.phase = "Paused".into();
             }
             "stop" => {
                 runtime.wanted_watch = false;
@@ -796,14 +836,19 @@ fn engine_action(
                 if !has_session(&state.root) {
                     bail!("Connect TikTok first");
                 }
-                if runtime.quitting || runtime.stopping || runtime.pending.is_some() {
-                    bail!("Finish the queued operation first");
+                if runtime.quitting {
+                    bail!("The app is exiting");
                 }
+                interrupt_worker(&mut runtime)?;
                 archiver_engine::db::tray_state::set_polling_enabled(true)?;
                 runtime.wanted_watch = true;
                 runtime.failures = 0;
                 runtime.restart_at = None;
-                request_stop(&state, &mut runtime)?;
+                let visible = state.prefs.lock().unwrap().visible_browser;
+                start_child(&app, &mut runtime, Job {
+                    mode: if visible { "dev" } else { "watch" }.into(),
+                    ids: vec![],
+                })?;
             }
             "login" => {
                 queue_job(
@@ -877,11 +922,10 @@ fn engine_action(
                 queue_job(&state, &mut runtime, job)?;
             }
             "quit" => {
+                interrupt_worker(&mut runtime)?;
                 runtime.quitting = true;
                 runtime.wanted_watch = false;
                 runtime.pending = None;
-                request_stop(&state, &mut runtime)?;
-                show_main(&app);
             }
             _ => bail!("Unknown action"),
         }
@@ -1442,7 +1486,7 @@ pub fn run() {
             let pause = MenuItem::with_id(app, "pause", "Pause", true, None::<&str>)?;
             let resume = MenuItem::with_id(app, "resume", "Resume", true, None::<&str>)?;
             let restart = MenuItem::with_id(app, "restart", "Restart", true, None::<&str>)?;
-            let quit = MenuItem::with_id(app, "quit", "Quit after current check", true, None::<&str>)?;
+            let quit = MenuItem::with_id(app, "quit", "Exit app", true, None::<&str>)?;
             let menu = Menu::with_items(app, &[&open, &check, &pause, &resume, &restart, &quit])?;
             TrayIconBuilder::with_id("archiver").icon(app.default_window_icon().unwrap().clone()).tooltip("TikTok Archiver").menu(&menu).show_menu_on_left_click(false)
                 .on_menu_event(|app, event| {

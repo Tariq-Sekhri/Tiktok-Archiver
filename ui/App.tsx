@@ -450,15 +450,15 @@ export default function App() {
     : health.status === "recovering" ? "Recovering browser"
     : health.status === "degraded" ? "Check failed" : undefined;
   const runnerState = data.quitting
-    ? "Exiting after current run"
+    ? "Exiting"
     : data.stopping
       ? "Finishing current run"
+      : data.paused
+        ? "Paused"
       : healthLabel
         ? healthLabel
       : data.worker_running && !["watch", "dev"].includes(data.worker_mode)
         ? data.phase
-      : data.paused
-        ? data.worker_running && !waiting ? "Running · pausing after run" : "Paused"
         : waiting
           ? !nextRun || remaining > 0 ? "Waiting" : "Starting next run"
           : data.worker_running
@@ -516,22 +516,22 @@ export default function App() {
                   <RefreshCw size={16} /> Run now
                 </button>
                 <button
-                  disabled={busy || !data.connected || data.stopping || data.quitting}
+                  disabled={busy || !data.connected || data.quitting}
                   onClick={() => void action(data.paused ? "resume" : "pause")}
                 >
                   {data.paused ? <Play size={16} /> : <Pause size={16} />}
                   {data.paused ? "Resume" : "Pause"}
                 </button>
                 <button
-                  disabled={busy || !data.connected || data.stopping || data.quitting || !!data.pending_mode}
-                  title="Finish the current run, then restart the archiver"
+                  disabled={busy || !data.connected || data.quitting}
+                  title="Stop the current run and restart immediately"
                   onClick={() => void action("restart")}
                 >
                   <RefreshCw size={16} /> Restart
                 </button>
                 <button
                   disabled={busy || data.quitting}
-                  title="Save notes and exit after the current run finishes"
+                  title="Save notes, stop the current run, and exit immediately"
                   onClick={() => void action("quit")}
                 >
                   <Power size={16} /> Exit app

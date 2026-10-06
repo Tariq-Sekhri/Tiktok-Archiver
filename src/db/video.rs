@@ -220,9 +220,10 @@ pub fn videos_file() -> Result<PathBuf> {
 
 pub fn load_all() -> Result<HashMap<String, Vec<Video>>> {
     let path = videos_file()?;
-    let file = fs::File::open(path)?;
+    // Read the whole file first: from_reader on an unbuffered File does one
+    // syscall per byte, which took ~11s for the 4.5 MB archive (27ms this way).
     let mut videos: HashMap<String, Vec<Video>> =
-        serde_json::from_reader(file).context("Error loading videos")?;
+        serde_json::from_slice(&fs::read(path)?).context("Error loading videos")?;
     let migrated = reenable_legacy_browser_retries(&mut videos);
     if migrated > 0 {
         Log::info(format!(

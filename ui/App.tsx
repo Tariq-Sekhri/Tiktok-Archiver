@@ -87,7 +87,16 @@ const runDuration = (seconds: number) => {
 // one item's start-to-finish flow, so they are excluded from the average.
 const MAX_ITEM_GAP_SECONDS = 15 * 60;
 const RECENT_ITEM_SAMPLES = 50;
-function PendingStats({ videos, pending }: { videos: Video[]; pending: number }) {
+// Mirrors MAX_DOWNLOAD_FAILURES in src/db/video.rs: the engine stops retrying
+// a video after this many failed attempts.
+const MAX_DOWNLOAD_FAILURES = 5;
+function PendingStats({ videos }: { videos: Video[] }) {
+  const queued = videos.filter((v) => v.status === "pending").length;
+  const failed = videos.filter((v) => v.status === "failed");
+  const unavailable = failed.filter((v) => !v.available).length;
+  const gaveUp = failed.filter((v) => v.available && (v.failures ?? 0) >= MAX_DOWNLOAD_FAILURES).length;
+  const retrying = failed.length - unavailable - gaveUp;
+  const pending = queued + retrying;
   const times = [...new Set(videos
     .filter((v) => v.status === "downloaded" && v.downloaded_at)
     .map((v) => `${v.id}|${v.downloaded_at}`))]
@@ -110,13 +119,21 @@ function PendingStats({ videos, pending }: { videos: Video[]; pending: number })
   const average = samples.length ? samples.reduce((sum, gap) => sum + gap, 0) / samples.length : undefined;
   const lastHour = times.filter((time) => now - time <= 3600_000).length;
   const last = times.at(-1);
-  const remaining = average === undefined ? undefined : average * pending;
+  // With work left but nothing finished for an hour, an average-based ETA
+  // would be fiction; say it is stalled instead.
+  const stalled = pending > 0 && lastHour === 0;
+  const remaining = average === undefined || stalled ? undefined : average * pending;
   const hours = remaining === undefined ? 0 : Math.floor(remaining / 3600);
   const minutes = remaining === undefined ? 0 : Math.round((remaining % 3600) / 60);
+  const estimate = pending === 0 ? "All caught up" : stalled ? "Stalled" : remaining === undefined ? "n/a" : `${hours ? `${hours} h ` : ""}${minutes} min`;
   return <dl className="pending-stats" aria-label="Pending download estimate">
-    <div><dt>Avg per item</dt><dd title={`Start-to-finish time per video (profile, provider download, Discord upload, pause), from the last ${samples.length} completions`}>{average === undefined ? "n/a" : runDuration(average)}</dd></div>
-    <div><dt>Est. remaining</dt><dd>{remaining === undefined ? "n/a" : `${hours ? `${hours} h ` : ""}${minutes} min`}</dd></div>
-    <div><dt>Est. finish</dt><dd>{remaining === undefined ? "n/a" : new Date(now + remaining * 1000).toLocaleString([], { weekday: "short", hour: "numeric", minute: "2-digit" })}</dd></div>
+    <div><dt>Queued</dt><dd title="Not downloaded yet">{queued.toLocaleString()}</dd></div>
+    <div><dt>Retrying</dt><dd title={`Failed fewer than ${MAX_DOWNLOAD_FAILURES} times; tried again next check`}>{retrying.toLocaleString()}</dd></div>
+    <div><dt>Gave up</dt><dd title={`Failed ${MAX_DOWNLOAD_FAILURES} times; no longer retried. See the Failed tab`}>{gaveUp.toLocaleString()}</dd></div>
+    <div><dt>Unavailable</dt><dd title="Deleted or private on TikTok; not retried. See the Failed tab">{unavailable.toLocaleString()}</dd></div>
+    <div><dt>Avg per item</dt><dd title={`Start-to-finish time per video, from the last ${samples.length} completions`}>{average === undefined ? "n/a" : runDuration(average)}</dd></div>
+    <div><dt>Est. remaining</dt><dd title={stalled ? "Videos are waiting but none finished in the last hour" : undefined}>{estimate}</dd></div>
+    <div><dt>Est. finish</dt><dd>{remaining === undefined || pending === 0 ? "n/a" : new Date(now + remaining * 1000).toLocaleString([], { weekday: "short", hour: "numeric", minute: "2-digit" })}</dd></div>
     <div><dt>Done last hour</dt><dd>{lastHour.toLocaleString()}</dd></div>
     <div><dt>Last completed</dt><dd>{last === undefined ? "n/a" : new Date(last).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}</dd></div>
   </dl>;
@@ -266,12 +283,19 @@ export default function App() {
     window.addEventListener("popstate", restore);
     return () => window.removeEventListener("popstate", restore);
   }, []);
+  // One snapshot at a time: if a request is slow, the 3-second timer must not
+  // stack new ones behind it (each held a backend thread until it finished).
+  const refreshing = useRef(false);
   const refresh = useCallback(async () => {
+    if (refreshing.current) return;
+    refreshing.current = true;
     try {
       await settings.refresh(() => invoke<Snapshot>("snapshot"));
       setConnectionError("");
     } catch (e) {
       setConnectionError(String(e));
+    } finally {
+      refreshing.current = false;
     }
   }, [settings]);
   const persistConfig = async (value: Snapshot) => {
@@ -967,7 +991,7 @@ function Library({
           </div>
         </div>
       </div>
-      {filter === "pending" && pendingCount > 0 && <PendingStats videos={data.videos} pending={pendingCount} />}
+      {filter === "pending" && <PendingStats videos={data.videos} />}
       {videos.length === 0 ? (
         <Empty
           title={

@@ -64,8 +64,8 @@ fn health_path() -> PathBuf {
 
 fn load() -> PollHealth {
     let path = health_path();
-    if let Ok(file) = fs::File::open(&path) {
-        if let Ok(state) = serde_json::from_reader(file) {
+    if let Ok(contents) = fs::read(&path) {
+        if let Ok(state) = serde_json::from_slice(&contents) {
             return state;
         }
     }

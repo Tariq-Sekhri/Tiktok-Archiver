@@ -39,9 +39,9 @@ fn state_path() -> PathBuf {
 
 fn load_state(path: &PathBuf) -> Result<TrayState> {
     ensure_file(path, "{}\n")?;
-    Ok(fs::File::open(path)
+    Ok(fs::read(path)
         .ok()
-        .and_then(|file| serde_json::from_reader(file).ok())
+        .and_then(|contents| serde_json::from_slice(&contents).ok())
         .unwrap_or_default())
 }
 

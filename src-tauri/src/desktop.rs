@@ -151,7 +151,10 @@ fn read_json(path: &Path) -> Result<Value> {
     if !path.exists() {
         return Ok(json!({}));
     }
-    Ok(serde_json::from_reader(fs::File::open(path)?)?)
+    // Never from_reader on a bare File: it issues one syscall per byte. That
+    // made each snapshot of seen_videos.json take ~11s under the library lock,
+    // so 3-second UI refreshes piled up and the window stopped updating.
+    Ok(serde_json::from_slice(&fs::read(path)?)?)
 }
 // Desktop snapshots also run with the watcher stopped, so repair old local
 // records here in small batches instead of waiting for the next archive poll.
@@ -613,7 +616,11 @@ fn snapshot_data(app: &AppHandle, state: &Desktop) -> GuiResult<Value> {
                         DownloadStatus::NotDownloaded => "pending",
                         DownloadStatus::DownloadFailed(_) => "failed",
                     };
-                    videos.push(json!({ "id": video.id.to_string(), "creator": video.username, "source": source, "favorite": video.is_fav, "url": video.url, "status": status, "resolution": video.resolution, "duration": mp4_duration(&path), "downloaded_at": video.download_date.map(|d| d.to_string()), "path": path, "bytes": size, "available": video.source_available }));
+                    let failures = match video.download_status {
+                        DownloadStatus::DownloadFailed(count) => count,
+                        _ => 0,
+                    };
+                    videos.push(json!({ "id": video.id.to_string(), "creator": video.username, "source": source, "favorite": video.is_fav, "url": video.url, "status": status, "failures": failures, "resolution": video.resolution, "duration": mp4_duration(&path), "downloaded_at": video.download_date.map(|d| d.to_string()), "path": path, "bytes": size, "available": video.source_available }));
                 }
             }
             let mut videos = crate::library::deduplicate_videos(videos);
@@ -1075,8 +1082,10 @@ fn cycle_duration_ms(line: &str) -> Option<u64> {
 fn recent_run_durations(root: &Path) -> VecDeque<u64> {
     // Reuse bounded support logs so Avg Run remains useful after restarting the desktop.
     let mut durations = VecDeque::new();
-    for name in ["archiver.previous.log", "archiver.log"] {
-        if let Ok(contents) = tail(&root.join("state").join(name), 64 * 1024) {
+    // Oldest to newest across today's log and the two most recent daily files.
+    let files = archiver_engine::db::logger::archiver_log_files(&root.join("state"));
+    for path in files.iter().take(3).rev() {
+        if let Ok(contents) = tail(path, 64 * 1024) {
             for duration in contents.lines().filter_map(cycle_duration_ms) {
                 durations.push_back(duration);
                 if durations.len() > 20 {
@@ -1091,8 +1100,8 @@ fn recent_run_durations(root: &Path) -> VecDeque<u64> {
 fn last_successful_check(root: &Path) -> Option<String> {
     // Restore header status after a desktop restart from the bounded support
     // logs, so installing a build does not erase the last successful check.
-    for name in ["archiver.log", "archiver.previous.log"] {
-        let Ok(contents) = tail(&root.join("state").join(name), 64 * 1024) else {
+    for path in archiver_engine::db::logger::archiver_log_files(&root.join("state")) {
+        let Ok(contents) = tail(&path, 64 * 1024) else {
             continue;
         };
         for line in contents.lines().rev() {
@@ -1170,12 +1179,21 @@ mod header_status_tests {
 #[tauri::command]
 fn read_logs(state: State<Desktop>, level: String) -> GuiResult<String> {
     gui((|| {
-        let file = match level.as_str() {
-            "info" | "errors" | "critical" => "archiver.log",
-            "diagnostic" => "diagnostic.log",
+        let state_dir = state.root.join("state");
+        match level.as_str() {
+            // Yesterday's daily file plus today's, so the viewer is not empty
+            // just after the midnight rotation.
+            "info" | "errors" | "critical" => {
+                let files = archiver_engine::db::logger::archiver_log_files(&state_dir);
+                let mut contents = String::new();
+                for path in files.iter().take(2).rev() {
+                    contents.push_str(&tail(path, 256 * 1024).unwrap_or_default());
+                }
+                Ok(contents)
+            }
+            "diagnostic" => tail(&state_dir.join("diagnostic.log"), 64 * 1024),
             _ => bail!("Unknown log type"),
-        };
-        tail(&state.root.join("state").join(file), 64 * 1024)
+        }
     })())
 }
 #[tauri::command]
@@ -1186,8 +1204,13 @@ fn export_diagnostics(state: State<Desktop>, path: String) -> GuiResult<()> {
             "TikTok Archiver desktop 2.0.0\nExported: {}\n\n",
             chrono::Local::now().to_rfc3339()
         );
-        for name in ["archiver.log", "archiver.previous.log", "diagnostic.log"] {
-            let mut contents = tail(&state.root.join("state").join(name), 64 * 1024)?;
+        let state_dir = state.root.join("state");
+        let mut files = archiver_engine::db::logger::archiver_log_files(&state_dir);
+        files.truncate(2);
+        files.push(state_dir.join("diagnostic.log"));
+        for path in files {
+            let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+            let mut contents = tail(&path, 256 * 1024)?;
             for upload in cfg.discord_uploads.values().flatten() {
                 if !upload.webhook_url.is_empty() {
                     contents = contents.replace(&upload.webhook_url, "[webhook removed]");

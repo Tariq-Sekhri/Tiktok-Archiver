@@ -104,6 +104,22 @@ pub fn pending_profile_sources(seen_vids: &HashMap<String, Vec<Video>>) -> Vec<S
     sources
 }
 
+// A creator profile that cannot be opened blocks every pending video in its
+// queue. Desktop health and retry limits must count that failed attempt too.
+pub fn record_pending_profile_failure(
+    seen_vids: &mut HashMap<String, Vec<Video>>,
+    source: &str,
+    error: &anyhow::Error,
+) -> Result<()> {
+    if let Some(videos) = seen_vids.get_mut(source) {
+        for video in videos.iter_mut().filter(|video| video.is_pending()) {
+            video.download_failed(error);
+        }
+        save_all(seen_vids).context("save pending profile failure attempts")?;
+    }
+    Ok(())
+}
+
 pub fn download_selected(seen_vids: &mut HashMap<String, Vec<Video>>, ids: &[i64]) -> Result<()> {
     propagate_hardlinks(seen_vids)?;
     let mut queue = Vec::new();

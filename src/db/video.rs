@@ -150,8 +150,11 @@ impl Video {
                 self.id, self.username, failures
             ));
         } else {
+            // Desktop automatic retries stop permanently at five failures.
+            // An explicit Retry action can still reset this unavailable record.
+            self.source_available = false;
             Log::error(format!(
-                "Video {} from @{} has reached maximum download failures ({}/{MAX_DOWNLOAD_FAILURES}): {e:#}",
+                "Video {} from @{} assumed unavailable after maximum download failures ({}/{MAX_DOWNLOAD_FAILURES}); automatic retries stopped: {e:#}",
                 self.id, self.username, failures
             ));
         }
@@ -224,11 +227,28 @@ pub fn load_all() -> Result<HashMap<String, Vec<Video>>> {
     // syscall per byte, which took ~11s for the 4.5 MB archive (27ms this way).
     let mut videos: HashMap<String, Vec<Video>> =
         serde_json::from_slice(&fs::read(path)?).context("Error loading videos")?;
+    // Retire exhausted records from older desktop versions before the legacy
+    // migration can re-enable them. Keep downloaded files and metadata intact.
+    let mut retired = 0usize;
+    for video in videos.values_mut().flatten() {
+        if matches!(video.download_status, DownloadStatus::DownloadFailed(n) if n >= MAX_DOWNLOAD_FAILURES)
+            && (video.source_available || !video.browser_download_attempted)
+        {
+            video.source_available = false;
+            video.browser_download_attempted = true;
+            retired += 1;
+        }
+    }
     let migrated = reenable_legacy_browser_retries(&mut videos);
     if migrated > 0 {
         Log::info(format!(
             "Re-enabled {migrated} legacy downloader failure(s) for one browser-download attempt"
         ));
+    }
+    if retired > 0 {
+        Log::info(format!("Assumed {retired} exhausted video(s) unavailable; automatic retries stopped"));
+    }
+    if migrated > 0 || retired > 0 {
         save_all(&videos)?;
     }
     Ok(videos)

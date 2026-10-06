@@ -13,7 +13,7 @@ use crate::{
         tray_state::polling_enabled,
         video::{load_all, save_all, Video},
     },
-    download::{download_pending_for_source, download_selected, pending_profile_sources},
+    download::{download_pending_for_source, download_selected, pending_profile_sources, record_pending_profile_failure},
 };
 use anyhow::Result;
 use rand::seq::SliceRandom;
@@ -202,6 +202,12 @@ async fn main_loop(usernames: Vec<String>, config: Config) -> Result<(), Vec<Str
                         ));
                         return Err(errors);
                     }
+                    // Count creator-specific failures toward the desktop's
+                    // pending-video limit, after global browser/login/block
+                    // failures above have returned without retiring videos.
+                    if let Err(save_error) = record_pending_profile_failure(&mut seen, username, &e) {
+                        errors.push(format!("@{username} pending failures not saved: {save_error:#}"));
+                    }
                     false
                 } else {
                     true
@@ -273,6 +279,11 @@ async fn main_loop(usernames: Vec<String>, config: Config) -> Result<(), Vec<Str
                             "@{username} â€” TikTok rate limit signal, stopping poll"
                         ));
                         return Err(errors);
+                    }
+                    // Profile lookup failures used to leave the videos pending
+                    // forever because no downloader attempt was recorded.
+                    if let Err(save_error) = record_pending_profile_failure(&mut seen, &username, &e) {
+                        errors.push(format!("@{username} pending failures not saved: {save_error:#}"));
                     }
                     continue;
                 }

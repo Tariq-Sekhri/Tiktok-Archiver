@@ -353,8 +353,9 @@ export default function App() {
     const targetIds = new Set(action === "download-video" ? [parsedId] : ids);
     const patch = (s: Snapshot): Snapshot => {
       if (["retry", "download-video", "recheck-favorites"].includes(action)) return { ...s,
-        pending_mode: action === "download-video" ? "retry" : action,
-        stopping: s.worker_running,
+        pending_mode: s.worker_running && ["watch", "dev"].includes(s.worker_mode ?? "") && action !== "recheck-favorites"
+          ? undefined : action === "download-video" ? "retry" : action,
+        stopping: s.worker_running && action === "recheck-favorites",
         videos: s.videos.map((v) => targetIds.has(v.id) && v.status !== "downloaded"
           ? { ...v, status: "pending", failures: 0, available: true, confirmed_unavailable: false } : v),
       };

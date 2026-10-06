@@ -76,6 +76,8 @@ pub async fn timeout(wait_secs: u16, level: LogLevel) {
 }
 
 async fn main_loop(usernames: Vec<String>, config: Config) -> Result<(), Vec<String>> {
+    // Desktop downloads drain independently; legacy polls keep their original queue.
+    let independent_downloads = std::env::var_os("TTA_DESKTOP_CONTROL").is_some();
     let loop_start = Instant::now();
     let user_count = usernames.len();
     let mut errors = Vec::new();
@@ -154,7 +156,7 @@ async fn main_loop(usernames: Vec<String>, config: Config) -> Result<(), Vec<Str
                 "[main_loop] favorites fetch finished ({}ms)",
                 t0.elapsed().as_millis()
             ));
-            if favorites_ready {
+            if favorites_ready && !independent_downloads {
                 Log::console("Downloading Favorites".to_string());
                 if let Err(e) = download_pending_for_source(&mut seen, "favorite") {
                     let detail = format!("favorites browser download failed: {e:#}");
@@ -202,11 +204,12 @@ async fn main_loop(usernames: Vec<String>, config: Config) -> Result<(), Vec<Str
                         ));
                         return Err(errors);
                     }
-                    // Count creator-specific failures toward the desktop's
-                    // pending-video limit, after global browser/login/block
-                    // failures above have returned without retiring videos.
-                    if let Err(save_error) = record_pending_profile_failure(&mut seen, username, &e) {
-                        errors.push(format!("@{username} pending failures not saved: {save_error:#}"));
+                    // Independent desktop downloads do not depend on profile
+                    // discovery succeeding; only actual download attempts count.
+                    if !independent_downloads {
+                        if let Err(save_error) = record_pending_profile_failure(&mut seen, username, &e) {
+                            errors.push(format!("@{username} pending failures not saved: {save_error:#}"));
+                        }
                     }
                     false
                 } else {
@@ -226,7 +229,7 @@ async fn main_loop(usernames: Vec<String>, config: Config) -> Result<(), Vec<Str
                         Log::error(format!("@{username} check time not saved: {e:#}"));
                     }
                 }
-                if profile_ready {
+                if profile_ready && !independent_downloads {
                     Log::console(format!("Downloading @{username}"));
                     if let Err(e) = download_pending_for_source(&mut seen, username) {
                         let detail = format!("@{username} browser download failed: {e:#}");
@@ -249,7 +252,7 @@ async fn main_loop(usernames: Vec<String>, config: Config) -> Result<(), Vec<Str
             // Visit each remaining creator once, download its whole pending
             // queue, then move on.  Multiple pending videos for a creator keep
             // using the same profile after each overlay is closed.
-            for username in pending_profile_sources(&seen) {
+            for username in pending_profile_sources(&seen).into_iter().filter(|_| !independent_downloads) {
                 if usernames.iter().any(|tracked| tracked == &username) {
                     continue;
                 }
@@ -304,12 +307,14 @@ async fn main_loop(usernames: Vec<String>, config: Config) -> Result<(), Vec<Str
         );
     }
 
-    // Desktop quality upgrades finish after normal archive writes, avoiding
-    // competing snapshots or Discord enqueue. Blocking HTTP must run outside
-    // Tokio's async thread; await it before another poll can mutate the snapshot.
+    // Desktop quality checks use a fresh snapshot on their blocking thread.
+    // Field-level saves preserve concurrent discovery/download updates.
     if std::env::var_os("TTA_DESKTOP_CONTROL").is_some() {
         if let Err(error) =
-            tokio::task::spawn_blocking(move || crate::quality::check_due(&mut seen))
+            tokio::task::spawn_blocking(move || {
+                let mut current = load_all()?;
+                crate::quality::check_due(&mut current)
+            })
                 .await
                 .unwrap_or_else(|error| Err(error.into()))
         {

@@ -150,7 +150,11 @@ pub fn handle_poll_cycle_errors(errors: &[String]) {
 
     let combined = errors.join("\n\n");
     if is_browser_failure(&combined) {
-        match critical_recovery::kill_archiver_chrome() {
+        // Discovery recovery must preserve independent provider Chrome sessions.
+        let cleanup = if std::env::var_os("TTA_DESKTOP_CONTROL").is_some() {
+            critical_recovery::kill_chrome_for_profile(&state_dir().join("tiktok_profile"))
+        } else { critical_recovery::kill_archiver_chrome() };
+        match cleanup {
             Ok(killed) => {
                 Log::info(format!(
                     "browser recovery: removed {killed} leftover Chrome process(es); failure streak preserved"

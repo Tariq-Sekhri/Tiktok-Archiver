@@ -175,8 +175,7 @@ fn scan_unknown_resolutions(state: &Desktop, cfg: &Config) -> Result<()> {
             return Ok(());
         }
 
-        let file_path = state.root.join("state/seen_videos.json");
-        let mut videos: HashMap<String, Vec<Video>> = serde_json::from_value(read_json(&file_path)?)?;
+        let mut videos = archiver_engine::db::video::load_all()?;
         let mut targets: Vec<_> = videos
             .values()
             .flatten()
@@ -207,7 +206,7 @@ fn scan_unknown_resolutions(state: &Desktop, cfg: &Config) -> Result<()> {
         scan.cursor = (start + BATCH_SIZE.min(targets.len())) % targets.len();
         scan.last_scan = Some(Instant::now());
         if changed > 0 {
-            atomic_write_text(&file_path, &serde_json::to_string_pretty(&videos)?)?;
+            archiver_engine::db::video::save_all(&videos)?;
             archiver_engine::db::logger::Log::info(format!(
                 "Filled local resolution metadata for {changed} video record(s)"
             ));
@@ -586,6 +585,24 @@ fn parse_video_input(input: &str) -> Option<(Option<String>, i64)> {
     Some((Some(username), id))
 }
 fn queue_job(state: &Desktop, runtime: &mut Runtime, job: Job) -> Result<()> {
+    // Active desktop downloads share one continuous queue; manual requests no
+    // longer stop discovery or launch a competing downloader.
+    if runtime.child.is_some() && matches!(runtime.mode.as_str(), "watch" | "dev")
+        && matches!(job.mode.as_str(), "retry" | "download-link") {
+        let ids = if job.mode == "download-link" {
+            let username = &job.ids[0];
+            let id: i64 = job.ids[1].parse()?;
+            let mut seen = archiver_engine::db::video::load_all()?;
+            if !seen.values().flatten().any(|v| v.id == id) {
+                seen.entry(username.clone()).or_default().push(Video::new(
+                    format!("https://www.tiktok.com/@{username}/video/{id}"), id, username.clone()));
+                archiver_engine::db::video::save_all(&seen)?;
+            }
+            vec![id]
+        } else { job.ids.iter().map(|id| id.parse()).collect::<Result<Vec<i64>, _>>()? };
+        archiver_engine::download::queue_selected(&ids)?;
+        return Ok(());
+    }
     if runtime.pending.is_some() {
         bail!("An operation is already queued. Wait for it to finish");
     }

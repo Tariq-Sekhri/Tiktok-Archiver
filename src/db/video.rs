@@ -221,12 +221,30 @@ pub fn videos_file() -> Result<PathBuf> {
     Ok(path)
 }
 
+// Desktop threads/processes keep a baseline so saves apply only their own edits.
+// The OS lock is released even when Pause terminates a worker mid-operation.
+type VideoMap = HashMap<String, Vec<Video>>;
+thread_local! {
+    static SAVE_BASELINE: std::cell::RefCell<Option<VideoMap>> = const { std::cell::RefCell::new(None) };
+}
+fn desktop_store() -> bool { std::env::var_os("TTA_DATA_DIR").is_some() }
+fn store_lock() -> Result<fs::File> {
+    fs::create_dir_all(state_dir())?;
+    let lock = fs::File::options().read(true).write(true).create(true).truncate(false)
+        .open(state_dir().join("seen_videos.lock"))?;
+    lock.lock().context("lock video database")?;
+    Ok(lock)
+}
+
 pub fn load_all() -> Result<HashMap<String, Vec<Video>>> {
+    let guard = if desktop_store() { Some(store_lock()?) } else { None };
     let path = videos_file()?;
     // Read the whole file first: from_reader on an unbuffered File does one
     // syscall per byte, which took ~11s for the 4.5 MB archive (27ms this way).
     let mut videos: HashMap<String, Vec<Video>> =
         serde_json::from_slice(&fs::read(path)?).context("Error loading videos")?;
+    if desktop_store() { SAVE_BASELINE.with(|baseline| *baseline.borrow_mut() = Some(videos.clone())); }
+    drop(guard);
     // Retire exhausted records from older desktop versions before the legacy
     // migration can re-enable them. Keep downloaded files and metadata intact.
     let mut retired = 0usize;
@@ -291,13 +309,54 @@ fn reenable_legacy_browser_retries(videos: &mut HashMap<String, Vec<Video>>) -> 
 }
 
 pub fn save_all(map: &HashMap<String, Vec<Video>>) -> Result<()> {
+    let guard = if desktop_store() { Some(store_lock()?) } else { None };
     let path = videos_file()?;
+    let mut merged;
+    let output = if desktop_store() {
+        merged = serde_json::from_slice::<VideoMap>(&fs::read(&path)?)?;
+        SAVE_BASELINE.with(|baseline| {
+            let baseline = baseline.borrow();
+            for (source, videos) in map {
+                let previous = baseline.as_ref().and_then(|old| old.get(source));
+                let previous: HashMap<_, _> = previous.into_iter().flatten().map(|v| (v.id, v)).collect();
+                let current = merged.entry(source.clone()).or_default();
+                let positions: HashMap<_, _> = current.iter().enumerate().map(|(i, v)| (v.id, i)).collect();
+                for incoming in videos {
+                    let old = previous.get(&incoming.id).copied();
+                    if old == Some(incoming) { continue; }
+                    if let Some(index) = positions.get(&incoming.id) {
+                        let existing = &mut current[*index];
+                        if let Some(old) = old {
+                            // Merge fields independently: a resolution scan cannot undo a download.
+                            macro_rules! edit { ($field:ident) => { if incoming.$field != old.$field { existing.$field = incoming.$field.clone(); } }; }
+                            edit!(url); edit!(username); edit!(is_fav); edit!(download_status);
+                            edit!(source_available); edit!(browser_download_attempted);
+                            edit!(resolution); edit!(download_date);
+                        }
+                        // Rediscovery of an existing ID must keep its saved download state.
+                    } else if old.is_none() { current.push(incoming.clone()); }
+                }
+            }
+            if let Some(previous) = baseline.as_ref() {
+                for (source, videos) in previous {
+                    if let Some(current) = merged.get_mut(source) {
+                        let old_ids: HashSet<_> = videos.iter().map(|v| v.id).collect();
+                        let next_ids: HashSet<_> = map.get(source).into_iter().flatten().map(|v| v.id).collect();
+                        current.retain(|v| !old_ids.contains(&v.id) || next_ids.contains(&v.id));
+                    }
+                }
+            }
+        });
+        &merged
+    } else { map };
     let json = if cfg!(debug_assertions) {
-        serde_json::to_string_pretty(map)?
+        serde_json::to_string_pretty(output)?
     } else {
-        serde_json::to_string(map)?
+        serde_json::to_string(output)?
     };
     atomic_write_text(&path, &json)?;
+    if desktop_store() { SAVE_BASELINE.with(|baseline| *baseline.borrow_mut() = Some(map.clone())); }
+    drop(guard);
     Ok(())
 }
 

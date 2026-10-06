@@ -60,6 +60,10 @@ pub fn run_worker(args: &[String]) -> anyhow::Result<()> {
                     "Sign into TikTok from Settings before starting the watcher"
                 );
                 discord::start_worker();
+                // Both loops belong to this worker; immediate desktop controls
+                // terminate both and their child processes together.
+                std::thread::Builder::new().name("download-queue".into())
+                    .spawn(download::continuous_queue)?;
                 core::default_loop().await;
                 Ok(())
             }

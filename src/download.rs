@@ -72,6 +72,60 @@ fn configured_providers() -> Result<Vec<DownloadProvider>> {
     Ok(providers)
 }
 
+// Desktop queue runs beside discovery and through poll cooldowns. Reload
+// between bounded batches; keep existing providers, hardlinks and Discord.
+pub fn continuous_queue() {
+    let mut retry_after = HashMap::<i64, Instant>::new();
+    Log::info("independent download queue started".into());
+    loop {
+        if std::env::var_os("TTA_DESKTOP_CONTROL").is_some_and(|root|
+            PathBuf::from(root).join("stop").exists()) { return; }
+        let result = (|| -> Result<()> {
+            let mut seen = crate::db::video::load_all()?;
+            let before_links = seen.clone();
+            propagate_hardlinks(&mut seen)?;
+            if seen != before_links { save_all(&seen)?; }
+            let now = Instant::now();
+            retry_after.retain(|_, deadline| *deadline > now);
+            let mut queue: Vec<_> = seen.iter().flat_map(|(source, videos)| {
+                videos.iter().enumerate().filter(|(_, v)| v.is_pending()
+                    && !retry_after.contains_key(&v.id))
+                    .map(|(index, v)| (v.id, source.clone(), index)).collect::<Vec<_>>()
+            }).collect();
+            queue.sort_by_key(|(id, _, _)| *id);
+            queue.dedup_by_key(|(id, _, _)| *id);
+            queue.truncate(TTSAVE_HTTP_WORKERS);
+            if queue.is_empty() { return Ok(()); }
+            let ids: Vec<_> = queue.iter().map(|(id, _, _)| *id).collect();
+            let result = run_download_queue(&mut seen,
+                queue.into_iter().map(|(_, source, index)| (source, index)).collect(),
+                "independent queue");
+            for id in ids { retry_after.insert(id, Instant::now() + Duration::from_secs(60)); }
+            result
+        })();
+        if let Err(error) = result { Log::error(format!("independent download queue: {error:#}")); }
+        std::thread::sleep(Duration::from_secs(1));
+    }
+}
+
+/// Manual desktop requests become durable Pending state without stopping discovery.
+pub fn queue_selected(ids: &[i64]) -> Result<()> {
+    let mut seen = crate::db::video::load_all()?;
+    let mut confirmed = crate::db::video::confirmed_unavailable()?;
+    for id in ids { confirmed.remove(&id.to_string()); }
+    crate::db::video::save_unavailable_confirmations(&confirmed)?;
+    for video in seen.values_mut().flatten().filter(|v| ids.contains(&v.id)) {
+        if !video.file_path()?.is_file() {
+            video.download_status = crate::db::video::DownloadStatus::NotDownloaded;
+            video.source_available = true;
+            video.browser_download_attempted = false;
+            video.resolution = None;
+            video.download_date = None;
+        }
+    }
+    save_all(&seen)
+}
+
 pub fn download_pending_for_source(
     seen_vids: &mut HashMap<String, Vec<Video>>,
     source_key: &str,

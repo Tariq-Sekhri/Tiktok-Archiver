@@ -154,6 +154,9 @@ pub fn download_selected(seen_vids: &mut HashMap<String, Vec<Video>>, ids: &[i64
             )),
         }
     }
+    // Persist Pending before network work, so Missing does not reappear while
+    // the desktop retry worker starts or a provider takes time to respond.
+    save_all(seen_vids).context("save queued retry state")?;
     run_download_queue(seen_vids, queue, "targeted retry")
 }
 

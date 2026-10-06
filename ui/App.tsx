@@ -312,6 +312,8 @@ export default function App() {
   };
   useEffect(() => {
     if (!isAppAvailable()) return;
+    const onMutationError = (event: Event) => setError((event as CustomEvent<string>).detail);
+    window.addEventListener("archiver-ui-error", onMutationError);
     void refresh();
     const timer = setInterval(() => void refresh(), 3000);
     const listeners = [
@@ -325,6 +327,7 @@ export default function App() {
       }),
     ];
     return () => {
+      window.removeEventListener("archiver-ui-error", onMutationError);
       clearInterval(timer);
       listeners.forEach((p) => void p.then((unlisten) => unlisten()));
     };
@@ -345,16 +348,46 @@ export default function App() {
       setBusy(false);
     }
   };
-  const action = (action: string, ids: string[] = []) =>
-    task(
-      async () => {
+  const action = async (action: string, ids: string[] = []) => {
+    const parsedId = ids[0]?.match(/(?:\/video\/)?(\d{15,})/)?.[1];
+    const targetIds = new Set(action === "download-video" ? [parsedId] : ids);
+    const patch = (s: Snapshot): Snapshot => {
+      if (["retry", "download-video", "recheck-favorites"].includes(action)) return { ...s,
+        pending_mode: action === "download-video" ? "retry" : action,
+        stopping: s.worker_running,
+        videos: s.videos.map((v) => targetIds.has(v.id) && v.status !== "downloaded"
+          ? { ...v, status: "pending", failures: 0, available: true, confirmed_unavailable: false } : v),
+      };
+      if (action === "confirm-unavailable") return { ...s,
+        videos: s.videos.map((v) => targetIds.has(v.id) ? { ...v, confirmed_unavailable: true, available: false } : v),
+      };
+      if (action === "pause") return { ...s, paused: true, worker_running: false, stopping: false,
+        preferences: { ...s.preferences, watcher_enabled: false } };
+      if (["resume", "start", "restart", "check"].includes(action)) return { ...s, paused: false,
+        worker_running: true, stopping: false, next_run_at: undefined, pending_mode: undefined,
+        preferences: { ...s.preferences, watcher_enabled: true }, phase: "Starting the archiver" };
+      if (action === "quit") return { ...s, quitting: true, worker_running: false };
+      if (action === "login") return { ...s, pending_mode: "login", stopping: s.worker_running, phase: "Opening TikTok sign-in" };
+      if (action === "finish-login") return { ...s, login_ready: false, phase: "Saving TikTok session" };
+      if (action === "cancel-login") return { ...s, login_ready: false, stopping: true, phase: "Cancelling sign-in" };
+      if (action === "stop") return { ...s, stopping: s.worker_running, pending_mode: undefined,
+        preferences: { ...s.preferences, watcher_enabled: false } };
+      return s;
+    };
+    setError("");
+    try {
+      await settings.save(patch, async () => {
         if (action === "quit") await flushNotes.current();
         await invoke("engine_action", { action, ids });
-      },
-      ["retry", "recheck-favorites", "download-video"].includes(action)
-        ? "Queued. The current check will finish first."
-        : undefined,
-    );
+      });
+      void refresh();
+      return true;
+    } catch (error) {
+      setError(String(error));
+      void refresh();
+      return false;
+    }
+  };
   const saveConfig = async (config: Config) => {
     if (!data) return;
     // Apply only the fields this edit changed so queued edits compose.
@@ -405,6 +438,11 @@ export default function App() {
       return () => clearTimeout(timer);
     }
   }, [notice]);
+  useEffect(() => {
+    if (!error) return;
+    const timer = setTimeout(() => setError(""), 8000);
+    return () => clearTimeout(timer);
+  }, [error]);
   if (!isAppAvailable())
     return (
       <div className="standalone">
@@ -437,8 +475,9 @@ export default function App() {
   const savePreferences = async (preferences: Preferences, autostart: boolean) => {
     setError("");
     try {
+      const changes = changedFields(data.preferences, preferences);
       await settings.save(
-        (s) => ({ ...s, preferences, autostart }),
+        (s) => ({ ...s, preferences: { ...s.preferences, ...changes }, autostart }),
         (s) => invoke("save_preferences", { value: s.preferences, autostart: s.autostart }),
       );
     } catch (e) {
@@ -561,7 +600,7 @@ export default function App() {
         <main>
           <div className={`content${page === "Library" ? " library-content" : ""}`}>
             {(error || connectionError) && (
-              <div className="alert error" role="alert">
+              <div className="alert error error-toast" role="alert">
                 <span>{error || connectionError}</span>
                 <button
                   aria-label="Dismiss error"
@@ -844,6 +883,7 @@ function Library({
   const loadMoreRef = useRef<HTMLButtonElement>(null);
   const pendingCount = data.videos.filter((video) => video.status === "pending").length;
   const failedCount = data.videos.filter((video) => video.status === "failed" && !video.confirmed_unavailable).length;
+  const missingCount = data.videos.filter((video) => video.status === "missing").length;
   const [suggestionsOpen, setSuggestionsOpen] = useState(false);
   const [activeSuggestion, setActiveSuggestion] = useState(-1);
   const usernameQuery = search.trim().replace(/^@/, "").toLowerCase();
@@ -944,6 +984,9 @@ function Library({
               )}
               {key === "failed" && failedCount > 0 && (
                 <sup className="filter-count" aria-label={`${failedCount} failed videos`}>{failedCount.toLocaleString()}</sup>
+              )}
+              {key === "missing" && missingCount > 0 && (
+                <sup className="filter-count" aria-label={`${missingCount} missing videos`}>{missingCount.toLocaleString()}</sup>
               )}
             </button>
           ))}
@@ -1190,7 +1233,10 @@ function Library({
       {confirmUnavailable && <UnavailableConfirmation
         video={confirmUnavailable}
         onCancel={() => setConfirmUnavailable(undefined)}
-        onConfirm={() => action("confirm-unavailable", [confirmUnavailable.id])}
+        onConfirm={() => {
+          setConfirmUnavailable(undefined);
+          return action("confirm-unavailable", [confirmUnavailable.id]);
+        }}
       />}
     </>
   );

@@ -830,6 +830,14 @@ main {
 .confirmation-video small { color: var(--muted); }
 .confirmation-dialog p { font-size: 13px; line-height: 1.6; color: var(--muted); margin: 16px 0 22px; }
 .confirmation-actions { display: flex; justify-content: flex-end; gap: 8px; }
+.error-toast {
+  position: fixed;
+  right: 20px;
+  bottom: 20px;
+  z-index: 100;
+  width: min(440px, calc(100vw - 40px));
+  box-shadow: 0 12px 40px #0008;
+}
 .card-actions button,
 .card-actions a {
   display: inline-flex;

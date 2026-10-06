@@ -104,6 +104,7 @@ struct Runtime {
     last_error: Option<String>,
     failures: u32,
     restart_at: Option<Instant>,
+    retry_ids: Vec<String>,
     activity: VecDeque<Activity>,
 }
 impl Default for Runtime {
@@ -125,6 +126,7 @@ impl Default for Runtime {
             last_error: None,
             failures: 0,
             restart_at: None,
+            retry_ids: vec![],
             activity: VecDeque::new(),
         }
     }
@@ -509,6 +511,8 @@ fn start_child(app: &AppHandle, runtime: &mut Runtime, job: Job) -> Result<()> {
     }
     .into();
     runtime.mode = job.mode;
+    if runtime.mode == "retry" { runtime.retry_ids = job.ids; }
+    else { runtime.retry_ids.clear(); }
     runtime.next_run_at = None;
     runtime.run_started_at = None;
     runtime.child = Some(child);
@@ -556,6 +560,7 @@ fn interrupt_worker(runtime: &mut Runtime) -> Result<()> {
     runtime.child = None;
     runtime.mode.clear();
     runtime.pending = None;
+    runtime.retry_ids.clear();
     runtime.stopping = false;
     runtime.login_ready = false;
     runtime.next_run_at = None;
@@ -587,8 +592,10 @@ fn queue_job(state: &Desktop, runtime: &mut Runtime, job: Job) -> Result<()> {
     if runtime.child.is_some() && !matches!(runtime.mode.as_str(), "watch" | "dev") {
         bail!("Finish the current operation first");
     }
+    request_stop(state, runtime)?;
+    if job.mode == "retry" { runtime.retry_ids = job.ids.clone(); }
     runtime.pending = Some(job);
-    request_stop(state, runtime)
+    Ok(())
 }
 fn show_main(app: &AppHandle) {
     if let Some(window) = app.get_webview_window("main") {
@@ -680,9 +687,20 @@ fn snapshot_data(app: &AppHandle, state: &Desktop) -> GuiResult<Value> {
             });
         }
         let cached = cache.as_ref().unwrap();
-        let videos = &cached.videos;
+        let mut videos = cached.videos.clone();
         let total_bytes = cached.bytes;
         let runtime = state.runtime.lock().unwrap();
+        // Queueing a lost file changes its visible state before the retry worker
+        // can start. Keep it out of Missing throughout the queued operation.
+        for video in &mut videos {
+            if runtime.retry_ids.iter().any(|id| video["id"].as_str() == Some(id.as_str()))
+                && video["status"] != "downloaded" {
+                video["status"] = json!("pending");
+                video["confirmed_unavailable"] = json!(false);
+                video["available"] = json!(true);
+                video["failures"] = json!(0);
+            }
+        }
         Ok(
             json!({ "config": cfg, "preferences": prefs, "autostart": app.autolaunch().is_enabled().map_err(|e| anyhow!(e.to_string()))?, "connected": has_session(&state.root), "chrome_available": chrome_available(), "data_dir": state.root, "videos": videos, "total_bytes": total_bytes,
         "worker_running": runtime.child.is_some(), "worker_mode": runtime.mode, "pending_mode": runtime.pending.as_ref().map(|j| &j.mode), "stopping": runtime.stopping, "phase": runtime.phase, "login_ready": runtime.login_ready, "last_success": runtime.last_success, "last_error": runtime.last_error,
@@ -1391,6 +1409,7 @@ fn supervise(app: AppHandle) {
             runtime.next_run_at = None;
             runtime.run_started_at = None;
             runtime.mode.clear();
+            runtime.retry_ids.clear();
             runtime.stopping = false;
             runtime.login_ready = false;
             if status.success() {

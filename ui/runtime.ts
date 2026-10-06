@@ -7,7 +7,7 @@ import { version } from "../package.json";
 // The same production bundle runs in WebView2 and the installed HTTP interface.
 export const isBrowserPreview = !isTauri();
 export const isAppAvailable = () => isTauri() || isBrowserPreview;
-export async function invoke<T>(command: string, args: Record<string, unknown> = {}): Promise<T> {
+async function invokeRaw<T>(command: string, args: Record<string, unknown> = {}): Promise<T> {
   if (!isBrowserPreview) return nativeInvoke<T>(command, args);
   const response = await fetch("/__preview/invoke", {
     method: "POST", headers: { "Content-Type": "application/json" },
@@ -20,6 +20,15 @@ export async function invoke<T>(command: string, args: Record<string, unknown> =
   });
   if (!response.ok) throw new Error(result.error || "Browser preview request failed");
   return result as T;
+}
+const backgroundReads = new Set(["snapshot", "get_notes", "get_config_yaml", "read_logs", "update_status", "check_update"]);
+export async function invoke<T>(command: string, args: Record<string, unknown> = {}): Promise<T> {
+  try { return await invokeRaw<T>(command, args); }
+  catch (error) {
+    // Include autosaves on nested pages in the app's error toast channel.
+    if (!backgroundReads.has(command)) window.dispatchEvent(new CustomEvent("archiver-ui-error", { detail: String(error) }));
+    throw error;
+  }
 }
 export const convertFileSrc = (path: string) => isBrowserPreview
   ? `/__preview/media?path=${encodeURIComponent(path)}` : nativeFileSrc(path);

@@ -359,9 +359,9 @@ fn validate_config(mut value: Config) -> Result<Config> {
         || value
             .download_providers
             .iter()
-            .any(|p| !matches!(p.as_str(), "ttsave" | "documentaves" | "ssstik"))
+            .any(|p| !matches!(p.as_str(), "yt-dlp" | "ytdlp" | "ttsave" | "documentaves" | "ssstik"))
     {
-        bail!("Select TTSave and/or Documentaves as download providers");
+        bail!("Select yt-dlp, TTSave, and/or Documentaves as download providers");
     }
     for (source, uploads) in &value.discord_uploads {
         if source != "favorite" {
@@ -1144,6 +1144,28 @@ mod schedule_tests {
             "tracking_schedules": [{"id": "x", "name": "normal", "interval_minutes": 5}]
         });
         assert!(validate_config(serde_json::from_value(value).unwrap()).is_err());
+    }
+}
+#[cfg(test)]
+mod download_provider_tests {
+    use super::*;
+
+    #[test]
+    fn ytdlp_can_be_the_only_provider_or_an_ordered_fallback() {
+        for providers in [vec!["yt-dlp"], vec!["ttsave", "yt-dlp", "documentaves"]] {
+            let value = json!({"accounts": [], "download_dir": std::env::temp_dir(), "download_providers": providers});
+            let config = validate_config(serde_json::from_value(value).unwrap()).unwrap();
+            let saved: Config = serde_yaml::from_str(&serde_yaml::to_string(&config).unwrap()).unwrap();
+            assert_eq!(saved.download_providers, providers);
+        }
+    }
+
+    #[test]
+    fn still_requires_at_least_one_known_provider() {
+        for providers in [vec![], vec!["unknown"]] {
+            let value = json!({"accounts": [], "download_dir": std::env::temp_dir(), "download_providers": providers});
+            assert!(validate_config(serde_json::from_value(value).unwrap()).is_err());
+        }
     }
 }
 #[cfg(test)]

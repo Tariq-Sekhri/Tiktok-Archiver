@@ -11,6 +11,10 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+// Desktop provider selection restores the historical yt-dlp route without
+// replacing the queue's retry, hardlink, or Discord completion handling.
+mod ytdlp;
+
 const BETWEEN_VIDEO_DELAY: Duration = Duration::from_secs(12);
 const MIN_VIDEO_BYTES: u64 = 1024;
 const PROVIDER_DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(75);
@@ -27,6 +31,7 @@ const HTTP_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWe
 
 #[derive(Clone, Copy, Debug)]
 enum DownloadProvider {
+    YtDlp,
     TTSave,
     Documentaves,
 }
@@ -34,6 +39,7 @@ enum DownloadProvider {
 impl DownloadProvider {
     fn name(self) -> &'static str {
         match self {
+            Self::YtDlp => "yt-dlp",
             Self::TTSave => "TTSave",
             Self::Documentaves => "Documentaves",
         }
@@ -45,6 +51,7 @@ fn configured_providers() -> Result<Vec<DownloadProvider>> {
     let mut providers = Vec::new();
     for provider in configured {
         match provider.trim().to_ascii_lowercase().as_str() {
+            "yt-dlp" | "ytdlp" => providers.push(DownloadProvider::YtDlp),
             "ttsave" => providers.push(DownloadProvider::TTSave),
             "documentaves" | "ssstik" => providers.push(DownloadProvider::Documentaves),
             "snaptik" => Log::info(
@@ -59,7 +66,7 @@ fn configured_providers() -> Result<Vec<DownloadProvider>> {
     }
     if providers.is_empty() {
         return Err(anyhow!(
-            "No enabled download providers. Set download_providers to ttsave and/or documentaves"
+            "No enabled download providers. Select yt-dlp, ttsave, and/or documentaves"
         ));
     }
     Ok(providers)
@@ -144,10 +151,12 @@ fn run_download_queue(
     // Fast path: fetch TTSave MP4s over plain HTTP, several at once, without
     // Chrome. Anything it cannot finish falls through to the unchanged browser
     // flow below, which still owns retry/failure accounting.
-    let queue = if providers.iter().any(|p| matches!(p, DownloadProvider::TTSave)) {
-        download_queue_over_http(seen_vids, queue)?
+    // Only batch the first provider: choosing yt-dlp first must actually try
+    // it before TTSave, and later providers remain fallbacks for that item.
+    let (queue, rejected_by_ttsave) = if matches!(providers.first(), Some(DownloadProvider::TTSave)) {
+        download_queue_over_http(seen_vids, queue, providers.iter().any(|p| matches!(p, DownloadProvider::YtDlp)))?
     } else {
-        queue
+        (queue, std::collections::HashSet::new())
     };
     for (queue_index, (source_key, video_index)) in queue.iter().enumerate() {
         let started = Instant::now();
@@ -171,9 +180,10 @@ fn run_download_queue(
         // Provider pages accumulate redirects, ads, and result-page state.
         // Keep each item independent so a bad page cannot strand the rest of
         // the live queue.
-        let downloader = launch_public_downloader("https://ttsave.net", true)
-            .context("launch public downloader browser")?;
-        match download_video_from_browser(&downloader, &snapshot, &providers) {
+        let item_providers: Vec<_> = providers.iter().copied().filter(|provider| {
+            !rejected_by_ttsave.contains(&snapshot.id) || !matches!(provider, DownloadProvider::TTSave)
+        }).collect();
+        match download_video_from_providers(&snapshot, &item_providers) {
             Ok(()) => record_downloaded(seen_vids, source_key, *video_index, &snapshot, started)?,
             Err(error) => {
                 let (failures, is_pending) = if is_missing_profile_card_error(&error) {
@@ -216,7 +226,6 @@ fn run_download_queue(
             crate::db::poll_health::record_download_success();
         }
         // Release Chrome before the inter-video delay, not after it.
-        drop(downloader);
         if queue_index + 1 < queue.len() {
             Log::dev(format!(
                 "[browser-download] waiting {}s before the next video",
@@ -269,9 +278,11 @@ fn record_downloaded(
 fn download_queue_over_http(
     seen_vids: &mut HashMap<String, Vec<Video>>,
     queue: Vec<(String, usize)>,
-) -> Result<Vec<(String, usize)>> {
+    has_fallback: bool,
+) -> Result<(Vec<(String, usize)>, std::collections::HashSet<i64>)> {
     let mut jobs = Vec::new();
     let mut leftover = Vec::new();
+    let mut rejected = std::collections::HashSet::new();
     let mut ids = std::collections::HashSet::new();
     for (source_key, index) in queue {
         let video = seen_vids
@@ -289,7 +300,7 @@ fn download_queue_over_http(
         }
     }
     if jobs.is_empty() {
-        return Ok(leftover);
+        return Ok((leftover, rejected));
     }
     Log::dev(format!(
         "[ttsave-http] downloading {} video(s) with {TTSAVE_HTTP_WORKERS} workers",
@@ -338,7 +349,8 @@ fn download_queue_over_http(
                     save_all(seen_vids).context("save database after direct download")?;
                     crate::db::poll_health::record_download_success();
                 }
-                Err(error) if error.chain().any(|cause| cause.to_string().starts_with(TTSAVE_REJECTED)) => {
+                Err(error) if error.chain().any(|cause| cause.to_string().starts_with(TTSAVE_REJECTED))
+                    && !has_fallback => {
                     // Same retry accounting as a failed browser attempt.
                     let entry = &mut seen_vids.get_mut(source_key).expect("source key exists")[*index];
                     let failures = entry.download_failed(&error);
@@ -350,7 +362,12 @@ fn download_queue_over_http(
                     save_all(seen_vids).context("save database after direct download failure")?;
                 }
                 Err(error) => {
-                    // Not counted as a failure: the browser flow gets its turn.
+                    // A rejected TTSave item goes straight to another enabled
+                    // provider (including yt-dlp), without replaying its denial
+                    // in Chrome or charging a second failure to the queue.
+                    if error.chain().any(|cause| cause.to_string().starts_with(TTSAVE_REJECTED)) {
+                        rejected.insert(snapshot.id);
+                    }
                     Log::error(format!(
                         "[ttsave-http] video {} failed, falling back to browser: {error:#}",
                         snapshot.id
@@ -361,7 +378,7 @@ fn download_queue_over_http(
         }
         Ok(())
     })?;
-    Ok(leftover)
+    Ok((leftover, rejected))
 }
 
 fn ttsave_http_client() -> Result<reqwest::blocking::Client> {
@@ -476,8 +493,7 @@ fn is_missing_profile_card_error(error: &anyhow::Error) -> bool {
     })
 }
 
-fn download_video_from_browser(
-    downloader: &BrowserSession,
+fn download_video_from_providers(
     video: &Video,
     providers: &[DownloadProvider],
 ) -> Result<()> {
@@ -500,8 +516,21 @@ fn download_video_from_browser(
     }
 
     let mut failures = Vec::new();
+    // yt-dlp works without Chrome. Launch a public browser only if the
+    // configured fallback reaches a browser provider, then reuse it per item.
+    let mut downloader = None;
     for provider in providers {
-        match download_video_from_provider(downloader, *provider, &video.url, video.id, &target) {
+        let result = match provider {
+            DownloadProvider::YtDlp => ytdlp::download(&video.url, video.id, &target),
+            _ => (|| {
+                if downloader.is_none() {
+                    downloader = Some(launch_public_downloader("https://ttsave.net", true)
+                        .context("launch public downloader browser")?);
+                }
+                download_video_from_provider(downloader.as_ref().unwrap(), *provider, &video.url, video.id, &target)
+            })(),
+        };
+        match result {
             Ok(bytes) => {
                 Log::info(format!(
                     "Video {} downloaded through {} ({} bytes)",
@@ -536,6 +565,7 @@ fn download_video_from_provider(
     target: &Path,
 ) -> Result<u64> {
     match provider {
+        DownloadProvider::YtDlp => ytdlp::download(video_url, video_id, target),
         DownloadProvider::TTSave => {
             download_video_from_ttsave(session, video_url, video_id, target)
         }
@@ -818,6 +848,34 @@ mod tests {
         let header = [0, 0, 0, 24, b'f', b't', b'y', b'p', b'i', b's', b'o', b'm'];
         assert!(looks_like_mp4(&header));
         assert!(!looks_like_mp4(b"<!doctype html>"));
+    }
+
+    #[test]
+    #[ignore = "runs the yt-dlp queue in an isolated data directory with Discord disabled"]
+    fn ytdlp_queue_records_a_completed_live_download() {
+        std::env::var("TTA_DATA_DIR").expect("set an isolated TTA_DATA_DIR");
+        let config = crate::db::config::load_config().unwrap();
+        assert_eq!(config.download_providers, ["yt-dlp"]);
+        assert!(config.discord_uploads.is_empty(), "test must have no Discord destinations");
+        let url = std::env::var("TTA_TEST_TIKTOK_URL").expect("set TTA_TEST_TIKTOK_URL");
+        let id = url.rsplit('/').next().unwrap().parse::<i64>().unwrap();
+        let username = url.split('/').find_map(|p| p.strip_prefix('@')).unwrap().to_string();
+        let video = Video::new(url, id, username.clone());
+        let target = video.file_path().unwrap();
+        assert!(!target.exists(), "use a fresh test directory");
+        let mut seen = HashMap::from([(username.clone(), vec![video])]);
+        // Desktop manual downloads enter this queue inside Tokio. A missing
+        // or old executable must be installed without a blocking-runtime panic.
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            download_selected(&mut seen, &[id]).unwrap();
+        });
+        let downloaded = &seen[&username][0];
+        assert_eq!(downloaded.download_status, Downloaded);
+        assert!(downloaded.download_date.is_some());
+        assert!(downloaded.resolution.is_some());
+        assert!(mp4_dimensions(&target).unwrap().is_some());
+        let saved = crate::db::video::load_all().unwrap();
+        assert_eq!(saved[&username][0].download_status, Downloaded);
     }
 
     #[test]

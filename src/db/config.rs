@@ -17,7 +17,7 @@ pub struct Config {
     // Desktop-configured delay between runs; old configurations keep five minutes.
     #[serde(default = "default_poll_interval_minutes", deserialize_with = "deserialize_poll_interval_minutes")]
     pub poll_interval_minutes: u16,
-    /// Public downloader routes, tried in order. SnapTik is intentionally not
+    /// Desktop-selectable downloader routes, tried in order. SnapTik is intentionally not
     /// included: it frequently returns a low-resolution variant.
     #[serde(default = "default_download_providers")]
     pub download_providers: Vec<String>,

@@ -1969,6 +1969,8 @@ function SettingsPage({
   setup: () => void;
 }) {
   const [folder, setFolder] = useState(data.config.download_dir);
+  const enabledProviders = [...new Set(data.config.download_providers.map((id) =>
+    id === "ssstik" ? "documentaves" : id === "ytdlp" ? "yt-dlp" : id))];
   const [waitMinutes, setWaitMinutes] = useState(String(data.config.poll_interval_minutes ?? DEFAULT_WAIT_MINUTES));
   const validWait = waitMinutes.trim() !== "" && Number.isInteger(Number(waitMinutes)) && Number(waitMinutes) >= 1 && Number(waitMinutes) <= 60;
   // Autosave the wait interval shortly after typing stops.
@@ -2120,6 +2122,32 @@ function SettingsPage({
           Changing the folder does not move existing files. Stop the archiver
           before changing it.
         </p>
+      </Section>
+      <Section title="Download providers">
+        <p className="hint">Enabled providers are tried in order. Move your preferred provider to the top.</p>
+        {[
+          ...enabledProviders,
+          ...["yt-dlp", "ttsave", "documentaves"].filter((id) => !enabledProviders.includes(id)),
+        ].map((id) => {
+          const enabled = enabledProviders;
+          const index = enabled.indexOf(id);
+          const name = id === "yt-dlp" ? "yt-dlp" : id === "ttsave" ? "TTSave" : "Documentaves";
+          const move = (offset: number) => {
+            const next = [...enabled];
+            [next[index], next[index + offset]] = [next[index + offset], next[index]];
+            void saveConfig({ ...data.config, download_providers: next });
+          };
+          return <div className="provider-setting" key={id}>
+            <Toggle checked={index >= 0} label={name}
+              description={index >= 0 ? `Priority ${index + 1}` : "Disabled"}
+              disabled={busy || (index >= 0 && enabled.length === 1)}
+              onChange={(checked) => void saveConfig({ ...data.config, download_providers: checked ? [...enabled, id] : enabled.filter((p) => p !== id) })} />
+            {index >= 0 && <div className="button-row provider-order">
+              <button className="icon-button" aria-label={`Move ${name} up`} title="Move up" disabled={busy || index === 0} onClick={() => move(-1)}><ArrowUp size={16} /></button>
+              <button className="icon-button" aria-label={`Move ${name} down`} title="Move down" disabled={busy || index === enabled.length - 1} onClick={() => move(1)}><ArrowDown size={16} /></button>
+            </div>}
+          </div>;
+        })}
       </Section>
       <Section title="Wait between runs">
         <form onSubmit={(event) => event.preventDefault()}>

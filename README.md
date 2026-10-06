@@ -90,7 +90,8 @@ restarts; disable only this listener with `tailscale serve --https=8443 off`.
   `todo.md` is copied into `todo-notes.txt` once when desktop notes are first opened.
   Notes autosave, flush before quitting, and keep the previous save on disk.
   There is no import feature; subsequent edits only affect the app's notes.
-- Settings: reconnect/sign out, download folder, Windows startup, close-to-tray,
+- Settings: reconnect/sign out, download folder, provider enable/order controls (yt-dlp,
+  TTSave, Documentaves), Windows startup, close-to-tray,
   visible-browser troubleshooting, optional download-completion notifications,
   and a configurable wait between runs (1–60 minutes, default 5). Changes autosave
   and the wait setting applies to the next cooldown, including edits during a run.
@@ -99,6 +100,14 @@ restarts; disable only this listener with `tailscale serve --https=8443 off`.
   sanitized diagnostic export, exact-video retry, and Favorites cache recovery.
 
 ### Desktop data and startup
+
+In Settings, enable **yt-dlp** under **Download providers** and use the arrows
+to choose its priority. YAML accepts `download_providers: [yt-dlp, ttsave, documentaves]`.
+Existing provider selections stay unchanged. On first use, a missing or outdated
+yt-dlp is replaced with the current stable release after SHA256 verification in
+that installation's state folder (TikTok requires version 2026.08.19 or newer).
+It tries a disposable export of the saved TikTok cookies, then retries anonymously;
+completed MP4s use the normal retry, hardlink, and Discord handling.
 
 Desktop data lives in `%LOCALAPPDATA%/ca.sekhrit.tiktok-archiver/`; development
 builds use its `development/` subfolder. Config, cookies, Chrome profile, archive

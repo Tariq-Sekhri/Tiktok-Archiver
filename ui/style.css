@@ -880,6 +880,13 @@ footer span {
   align-items: stretch;
   gap: 16px;
 }
+.provider-setting {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+.provider-setting .toggle-row { flex: 1; min-width: 0; }
+.provider-order { flex-wrap: nowrap; flex-shrink: 0; }
 .settings-cards > .panel {
   flex: 1 1 390px;
   min-width: 0;

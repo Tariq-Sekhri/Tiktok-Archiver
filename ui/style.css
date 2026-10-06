@@ -808,10 +808,28 @@ main {
 }
 .card-actions {
   display: flex;
+  flex-wrap: wrap;
   justify-content: flex-end;
   gap: 4px;
   margin-top: 9px;
 }
+.confirmation-dialog {
+  width: min(420px, calc(100vw - 32px));
+  max-height: calc(100dvh - 32px);
+  overflow: auto;
+  color: var(--text);
+  background: #19171f;
+  border: 1px solid #44374f;
+  border-radius: 14px;
+  padding: 22px;
+  box-shadow: 0 24px 80px #0009;
+}
+.confirmation-dialog::backdrop { background: #09080ccc; }
+.confirmation-dialog .modal-heading { margin-bottom: 16px; }
+.confirmation-video { display: grid; gap: 5px; }
+.confirmation-video small { color: var(--muted); }
+.confirmation-dialog p { font-size: 13px; line-height: 1.6; color: var(--muted); margin: 16px 0 22px; }
+.confirmation-actions { display: flex; justify-content: flex-end; gap: 8px; }
 .card-actions button,
 .card-actions a {
   display: inline-flex;

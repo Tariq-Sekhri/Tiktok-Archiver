@@ -334,7 +334,8 @@ export default function App() {
     setError("");
     try {
       await fn();
-      await refresh();
+      // Archive snapshots can be slow; controls unlock when the action ends.
+      void refresh();
       if (message) setNotice(message);
       return true;
     } catch (e) {
@@ -382,14 +383,22 @@ export default function App() {
       throw error;
     }
   };
-  const openLocation = (kind: string, video?: Video) =>
-    task(() =>
-      invoke("open_location", {
+  const openLocation = async (kind: string, video?: Video) => {
+    // Opening a browser/player/folder does not mutate the archive or lock UI.
+    try {
+      if (kind === "tiktok" && video) {
+        await invoke("open_tiktok_url", { url: video.url });
+        return;
+      }
+      await invoke("open_location", {
         kind,
         id: video?.id ?? null,
         source: video?.source ?? null,
-      }),
-    );
+      });
+    } catch (error) {
+      setError(String(error));
+    }
+  };
   useEffect(() => {
     if (notice) {
       const timer = setTimeout(() => setNotice(""), 6500);
@@ -759,6 +768,44 @@ function VideoDownloader({ busy, action }: { busy: boolean; action: Action }) {
   );
 }
 type OpenLocation = (kind: string, video?: Video) => Promise<unknown>;
+function UnavailableConfirmation({ video, onCancel, onConfirm }: {
+  video: Video;
+  onCancel: () => void;
+  onConfirm: () => Promise<boolean>;
+}) {
+  const dialog = useRef<HTMLDialogElement>(null);
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState("");
+  useEffect(() => {
+    const element = dialog.current;
+    element?.showModal();
+    return () => element?.close();
+  }, []);
+  return (
+    <dialog ref={dialog} className="confirmation-dialog" aria-labelledby="unavailable-title"
+      aria-describedby="unavailable-description"
+      onCancel={(event) => { event.preventDefault(); if (!saving) onCancel(); }}>
+      <div className="modal-heading">
+        <strong id="unavailable-title">Confirm unavailable</strong>
+        <button className="icon-button" aria-label="Close confirmation" disabled={saving} onClick={onCancel}><X size={18} /></button>
+      </div>
+      <div className="confirmation-video"><strong>@{video.creator}</strong><small>{video.id}</small></div>
+      <p id="unavailable-description">Hide this video from Failed and stop automatic retries. The entry stays in All videos, where you can retry it later.</p>
+      {error && <p className="alert error" role="alert">{error}</p>}
+      <div className="confirmation-actions">
+        <button autoFocus disabled={saving} onClick={onCancel}>Cancel</button>
+        <button className="primary" disabled={saving} onClick={async () => {
+          setSaving(true);
+          setError("");
+          try {
+            if (await onConfirm()) onCancel();
+            else setError("Could not confirm this video. Try again.");
+          } finally { setSaving(false); }
+        }}>{saving ? <LoaderCircle size={15} className="spin" /> : <Check size={15} />} Confirm</button>
+      </div>
+    </dialog>
+  );
+}
 function Library({
   data,
   search,
@@ -793,6 +840,7 @@ function Library({
     });
   }, [filter, sortField, sortDirection, selectedResolutions]);
   const [visibleCount, setVisibleCount] = useState(48);
+  const [confirmUnavailable, setConfirmUnavailable] = useState<Video>();
   const loadMoreRef = useRef<HTMLButtonElement>(null);
   const pendingCount = data.videos.filter((video) => video.status === "pending").length;
   const failedCount = data.videos.filter((video) => video.status === "failed" && !video.confirmed_unavailable).length;
@@ -1085,11 +1133,7 @@ function Library({
                 <div className="card-actions">
                   {v.status === "failed" && !v.confirmed_unavailable && (
                     <button disabled={busy} title="Confirm unavailable and hide from Failed"
-                      onClick={async () => {
-                        if (await confirm("Confirm this video is no longer available on TikTok? It will be hidden from Failed and automatic retries will stop.", { title: "Confirm unavailable", kind: "warning" })) {
-                          await action("confirm-unavailable", [v.id]);
-                        }
-                      }}>
+                      onClick={() => setConfirmUnavailable(v)}>
                       <Check size={14} /> Confirm unavailable
                     </button>
                   )}
@@ -1143,6 +1187,11 @@ function Library({
           </button>
         </div>
       )}
+      {confirmUnavailable && <UnavailableConfirmation
+        video={confirmUnavailable}
+        onCancel={() => setConfirmUnavailable(undefined)}
+        onConfirm={() => action("confirm-unavailable", [confirmUnavailable.id])}
+      />}
     </>
   );
 }

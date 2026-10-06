@@ -42,7 +42,8 @@ pub(crate) async fn browser_invoke(app: AppHandle, request: Value) -> GuiResult<
         "sign_out" => sign_out(state)?,
         "get_notes" => return get_notes(state).map(Value::String),
         "save_notes" => save_notes(state, arg(args,"text")?)?,
-        "open_location" => open_location(app.clone(), state, arg(args,"kind")?, arg(args,"id")?, arg(args,"source")?)?,
+        "open_location" => open_location(app.clone(), arg(args,"kind")?, arg(args,"id")?, arg(args,"source")?).await?,
+        "open_tiktok_url" => open_tiktok_url(app.clone(), arg(args,"url")?).await?,
         "export_diagnostics" => export_diagnostics(state, arg(args,"path")?)?,
         "check_update" => return serde_json::to_value(crate::updates::check_update(app.clone()).await?).map_err(|e| e.to_string()),
         "update_status" => return serde_json::to_value(crate::updates::update_status(app.clone())).map_err(|e| e.to_string()),
@@ -1003,7 +1004,32 @@ fn save_config_yaml(app: AppHandle, state: State<Desktop>, yaml: String) -> GuiR
     save_config(app, state, value)
 }
 #[tauri::command]
-fn open_location(
+async fn open_tiktok_url(app: AppHandle, url: String) -> GuiResult<()> {
+    let parsed = tauri::Url::parse(&url).map_err(|error| error.to_string())?;
+    if parsed.scheme() != "https" || !matches!(parsed.host_str(), Some("www.tiktok.com" | "tiktok.com")) {
+        return Err("Invalid TikTok source URL".into());
+    }
+    // Use the URL already displayed on the card, without loading archive JSON.
+    // Shell browser launch must not block Tauri's UI thread.
+    tauri::async_runtime::spawn_blocking(move || {
+        app.opener().open_url(url, None::<&str>).map_err(|error| error.to_string())
+    }).await.map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
+async fn open_location(
+    app: AppHandle,
+    kind: String,
+    id: Option<String>,
+    source: Option<String>,
+) -> GuiResult<()> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<Desktop>();
+        open_location_blocking(app.clone(), state, kind, id, source)
+    }).await.map_err(|error| error.to_string())?
+}
+
+fn open_location_blocking(
     app: AppHandle,
     state: State<Desktop>,
     kind: String,
@@ -1522,7 +1548,7 @@ pub fn run() {
                 else { let _ = window.app_handle().emit("archiver-request-quit", ()); }
             }
         })
-        .invoke_handler(tauri::generate_handler![snapshot, save_config, save_preferences, engine_action, sign_out, get_config_yaml, save_config_yaml, open_location, read_logs, export_diagnostics, get_notes, save_notes, crate::updates::update_status, crate::updates::check_update, crate::updates::install_update]);
+        .invoke_handler(tauri::generate_handler![snapshot, save_config, save_preferences, engine_action, sign_out, get_config_yaml, save_config_yaml, open_location, open_tiktok_url, read_logs, export_diagnostics, get_notes, save_notes, crate::updates::update_status, crate::updates::check_update, crate::updates::install_update]);
     builder
         .run(tauri::generate_context!())
         .expect("Could not launch TikTok Archiver");

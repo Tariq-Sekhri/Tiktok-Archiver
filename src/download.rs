@@ -121,6 +121,13 @@ pub fn record_pending_profile_failure(
 }
 
 pub fn download_selected(seen_vids: &mut HashMap<String, Vec<Video>>, ids: &[i64]) -> Result<()> {
+    // Manual Retry restores the video to Failed/Pending and automatic retries.
+    let mut confirmed = crate::db::video::confirmed_unavailable()?;
+    let previous_count = confirmed.len();
+    for id in ids { confirmed.remove(&id.to_string()); }
+    if confirmed.len() != previous_count {
+        crate::db::video::save_unavailable_confirmations(&confirmed)?;
+    }
     propagate_hardlinks(seen_vids)?;
     let mut queue = Vec::new();
     for id in ids {
@@ -155,6 +162,12 @@ fn run_download_queue(
     queue: Vec<(String, usize)>,
     label: &str,
 ) -> Result<()> {
+    // Re-read confirmations before starting queued network work.
+    let confirmed = crate::db::video::confirmed_unavailable()?;
+    let queue: Vec<_> = queue.into_iter().filter(|(source, index)| {
+        seen_vids.get(source).and_then(|videos| videos.get(*index))
+            .is_none_or(|video| !confirmed.contains(&video.id.to_string()))
+    }).collect();
     if queue.is_empty() {
         Log::dev(format!("[browser-download] {label}: no videos queued"));
         return Ok(());

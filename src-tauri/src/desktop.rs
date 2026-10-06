@@ -617,10 +617,13 @@ fn snapshot_data(app: &AppHandle, state: &Desktop) -> GuiResult<Value> {
         }
         let prefs = state.prefs.lock().unwrap().clone();
         let metadata = fs::metadata(state.root.join("state/seen_videos.json")).ok();
+        let confirmed_metadata = fs::metadata(state.root.join("state/confirmed_unavailable.json")).ok();
+        let confirmed = archiver_engine::db::video::confirmed_unavailable()?;
         let stamp = format!(
-            "{:?}:{}",
+            "{:?}:{}:{:?}",
             metadata.map(|m| (m.modified().ok(), m.len())),
-            cfg.download_dir
+            cfg.download_dir,
+            confirmed_metadata.map(|m| (m.modified().ok(), m.len()))
         );
         let mut cache = state.library.lock().unwrap();
         if cache
@@ -658,7 +661,7 @@ fn snapshot_data(app: &AppHandle, state: &Desktop) -> GuiResult<Value> {
                         DownloadStatus::DownloadFailed(count) => count,
                         _ => 0,
                     };
-                    videos.push(json!({ "id": video.id.to_string(), "creator": video.username, "source": source, "favorite": video.is_fav, "url": video.url, "status": status, "failures": failures, "resolution": video.resolution, "duration": mp4_duration(&path), "downloaded_at": video.download_date.map(|d| d.to_string()), "path": path, "bytes": size, "available": video.source_available }));
+                    videos.push(json!({ "id": video.id.to_string(), "creator": video.username, "source": source, "favorite": video.is_fav, "url": video.url, "status": status, "failures": failures, "resolution": video.resolution, "duration": mp4_duration(&path), "downloaded_at": video.download_date.map(|d| d.to_string()), "path": path, "bytes": size, "available": video.source_available, "confirmed_unavailable": confirmed.contains(&video.id.to_string()) }));
                 }
             }
             let mut videos = crate::library::deduplicate_videos(videos);
@@ -810,6 +813,18 @@ fn engine_action(
                 runtime.wanted_watch = false;
                 interrupt_worker(&mut runtime)?;
                 runtime.phase = "Paused".into();
+            }
+            "confirm-unavailable" => {
+                if ids.is_empty() { bail!("Choose a failed video"); }
+                let records: HashMap<String, Vec<Video>> =
+                    serde_json::from_value(read_json(&state.root.join("state/seen_videos.json"))?)?;
+                if ids.iter().any(|id| !records.values().flatten().any(|video|
+                    video.id.to_string() == *id && matches!(video.download_status, DownloadStatus::DownloadFailed(_)))) {
+                    bail!("Only failed videos can be confirmed unavailable");
+                }
+                let mut confirmed = archiver_engine::db::video::confirmed_unavailable()?;
+                confirmed.extend(ids);
+                archiver_engine::db::video::save_unavailable_confirmations(&confirmed)?;
             }
             "stop" => {
                 runtime.wanted_watch = false;

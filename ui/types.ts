@@ -33,6 +33,7 @@ export interface Video {
   favorite: boolean;
   url: string;
   status: "downloaded" | "pending" | "failed" | "missing";
+  confirmed_unavailable?: boolean;
   failures?: number;
   resolution?: { width: number; height: number };
   duration?: number;

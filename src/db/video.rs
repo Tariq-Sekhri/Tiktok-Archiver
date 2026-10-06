@@ -240,6 +240,15 @@ pub fn load_all() -> Result<HashMap<String, Vec<Video>>> {
         }
     }
     let migrated = reenable_legacy_browser_retries(&mut videos);
+    // User confirmations are authoritative even if an active worker saved an
+    // older video snapshot after the desktop confirmed the source unavailable.
+    let confirmed = confirmed_unavailable()?;
+    for video in videos.values_mut().flatten() {
+        if confirmed.contains(&video.id.to_string()) && video.download_status != DownloadStatus::Downloaded {
+            video.source_available = false;
+            video.browser_download_attempted = true;
+        }
+    }
     if migrated > 0 {
         Log::info(format!(
             "Re-enabled {migrated} legacy downloader failure(s) for one browser-download attempt"
@@ -252,6 +261,18 @@ pub fn load_all() -> Result<HashMap<String, Vec<Video>>> {
         save_all(&videos)?;
     }
     Ok(videos)
+}
+
+// Separate confirmations prevent active desktop worker snapshots overwriting
+// the user's decision. An explicit Retry removes the ID from this file.
+pub fn confirmed_unavailable() -> Result<HashSet<String>> {
+    let path = state_dir().join("confirmed_unavailable.json");
+    if !path.exists() { return Ok(HashSet::new()); }
+    serde_json::from_slice(&fs::read(path)?).context("load unavailable confirmations")
+}
+
+pub fn save_unavailable_confirmations(ids: &HashSet<String>) -> Result<()> {
+    atomic_write_text(&state_dir().join("confirmed_unavailable.json"), &serde_json::to_string(ids)?)
 }
 
 fn reenable_legacy_browser_retries(videos: &mut HashMap<String, Vec<Video>>) -> usize {

@@ -795,6 +795,7 @@ function Library({
   const [visibleCount, setVisibleCount] = useState(48);
   const loadMoreRef = useRef<HTMLButtonElement>(null);
   const pendingCount = data.videos.filter((video) => video.status === "pending").length;
+  const failedCount = data.videos.filter((video) => video.status === "failed" && !video.confirmed_unavailable).length;
   const [suggestionsOpen, setSuggestionsOpen] = useState(false);
   const [activeSuggestion, setActiveSuggestion] = useState(-1);
   const usernameQuery = search.trim().replace(/^@/, "").toLowerCase();
@@ -817,7 +818,7 @@ function Library({
   const matchingVideos = data.videos.filter(
     (v) =>
       (filter === "all" ||
-        (filter === "favorites" ? v.favorite : v.status === filter)) &&
+        (filter === "favorites" ? v.favorite : v.status === filter && (filter !== "failed" || !v.confirmed_unavailable))) &&
       `${v.creator} ${v.id}`.toLowerCase().includes(search.trim().replace(/^@/, "").toLowerCase()),
   );
   const resolutionKey = (v: Video) => {
@@ -886,11 +887,15 @@ function Library({
             <button
               key={key}
               className={filter === key ? "selected" : ""}
+              title={key === "missing" ? "Previously downloaded, but the MP4 is no longer in its archive folder" : undefined}
               onClick={() => setFilter(key)}
             >
               {key === "favorites" && <Heart size={14} />} {label}
               {key === "pending" && pendingCount > 0 && (
                 <sup className="filter-count" aria-label={`${pendingCount} pending videos`}>{pendingCount.toLocaleString()}</sup>
+              )}
+              {key === "failed" && failedCount > 0 && (
+                <sup className="filter-count" aria-label={`${failedCount} failed videos`}>{failedCount.toLocaleString()}</sup>
               )}
             </button>
           ))}
@@ -1075,8 +1080,19 @@ function Library({
                         : "Source unavailable"}
                   </span>
                   <span className={`badge ${v.status}`}>{v.status}</span>
+                  {v.confirmed_unavailable && <span className="badge">Confirmed unavailable</span>}
                 </div>
                 <div className="card-actions">
+                  {v.status === "failed" && !v.confirmed_unavailable && (
+                    <button disabled={busy} title="Confirm unavailable and hide from Failed"
+                      onClick={async () => {
+                        if (await confirm("Confirm this video is no longer available on TikTok? It will be hidden from Failed and automatic retries will stop.", { title: "Confirm unavailable", kind: "warning" })) {
+                          await action("confirm-unavailable", [v.id]);
+                        }
+                      }}>
+                      <Check size={14} /> Confirm unavailable
+                    </button>
+                  )}
                   <a
                     href={v.url}
                     target="_blank"

@@ -3,7 +3,7 @@ use std::cmp::PartialEq;
 use std::fmt;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process;
 use std::sync::{Mutex, OnceLock};
 
@@ -121,13 +121,10 @@ fn append_level_log(path: &PathBuf, line: &str, durable: bool) -> std::io::Resul
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
-    // Bound the current log for support; retain one previous chunk for context.
-    if fs::metadata(path).is_ok_and(|metadata| metadata.len() >= 64 * 1024) {
-        let previous = path.with_extension("previous.log");
-        if previous.exists() {
-            fs::remove_file(&previous)?;
-        }
-        fs::rename(path, previous)?;
+    // Keep one file per day (archiver.YYYY-MM-DD.log) for a week of history
+    // instead of a 64 KiB window, which held only a few hours during backlogs.
+    if path.file_name().is_some_and(|name| name == "archiver.log") {
+        rotate_daily(path)?;
     }
     let mut file = OpenOptions::new().create(true).append(true).open(path)?;
     writeln!(file, "{line}")?;
@@ -135,6 +132,81 @@ fn append_level_log(path: &PathBuf, line: &str, durable: bool) -> std::io::Resul
         file.sync_data()?;
     }
     Ok(())
+}
+
+const LOG_RETENTION_DAYS: i64 = 7;
+
+fn rotate_daily(path: &Path) -> std::io::Result<()> {
+    let Ok(modified) = fs::metadata(path).and_then(|metadata| metadata.modified()) else {
+        return Ok(());
+    };
+    let day = chrono::DateTime::<chrono::Local>::from(modified).date_naive();
+    let today = chrono::Local::now().date_naive();
+    if day >= today {
+        return Ok(());
+    }
+    let dated = path.with_file_name(format!("archiver.{}.log", day.format("%Y-%m-%d")));
+    let moved = if dated.exists() {
+        fs::read(path).and_then(|contents| {
+            OpenOptions::new().append(true).open(&dated)?.write_all(&contents)?;
+            fs::remove_file(path)
+        })
+    } else {
+        fs::rename(path, &dated)
+    };
+    match moved {
+        // The desktop and its worker both log; the other process rotated first.
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        other => other?,
+    }
+    prune_daily_logs(path.parent().unwrap_or(Path::new(".")), today)
+}
+
+fn prune_daily_logs(dir: &Path, today: chrono::NaiveDate) -> std::io::Result<()> {
+    let oldest = today - chrono::Duration::days(LOG_RETENTION_DAYS);
+    for entry in fs::read_dir(dir)?.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let day = if name == "archiver.previous.log" {
+            // Pre-daily-rotation chunk: age it out by modification time.
+            entry
+                .metadata()
+                .and_then(|metadata| metadata.modified())
+                .ok()
+                .map(|time| chrono::DateTime::<chrono::Local>::from(time).date_naive())
+        } else {
+            name.strip_prefix("archiver.")
+                .and_then(|rest| rest.strip_suffix(".log"))
+                .and_then(|date| chrono::NaiveDate::parse_from_str(date, "%Y-%m-%d").ok())
+        };
+        if day.is_some_and(|day| day < oldest) {
+            fs::remove_file(entry.path())?;
+        }
+    }
+    Ok(())
+}
+
+/// Archiver logs newest first: today's `archiver.log`, then the daily files,
+/// then the legacy `archiver.previous.log` chunk if it is still around.
+pub fn archiver_log_files(state: &Path) -> Vec<PathBuf> {
+    let mut dated = fs::read_dir(state)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .and_then(|name| name.strip_prefix("archiver."))
+                .and_then(|rest| rest.strip_suffix(".log"))
+                .is_some_and(|date| chrono::NaiveDate::parse_from_str(date, "%Y-%m-%d").is_ok())
+        })
+        .collect::<Vec<_>>();
+    dated.sort();
+    dated.reverse();
+    let mut files = vec![state.join("archiver.log")];
+    files.extend(dated);
+    files.push(state.join("archiver.previous.log"));
+    files
 }
 
 fn log_helper(log: Log, durable: bool) {
@@ -260,5 +332,38 @@ mod support_log_tests {
         let long = compact_message(&"é".repeat(900));
         assert_eq!(long.chars().count(), 801);
         assert!(long.ends_with('…'));
+    }
+
+    #[test]
+    fn rotates_to_daily_files_and_keeps_one_week() {
+        let dir = std::env::temp_dir().join(format!("tta-log-rotate-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let today = chrono::Local::now().date_naive();
+        let day = |days: i64| (today - chrono::Duration::days(days)).format("%Y-%m-%d").to_string();
+        let current = dir.join("archiver.log");
+        fs::write(&current, "yesterday\n").unwrap();
+        let yesterday = std::time::SystemTime::now() - std::time::Duration::from_secs(36 * 3600);
+        fs::File::options().write(true).open(&current).unwrap().set_modified(yesterday).unwrap();
+        fs::write(dir.join(format!("archiver.{}.log", day(6))), "kept\n").unwrap();
+        fs::write(dir.join(format!("archiver.{}.log", day(8))), "expired\n").unwrap();
+
+        rotate_daily(&current).unwrap();
+
+        let rotated = dir.join(format!(
+            "archiver.{}.log",
+            chrono::DateTime::<chrono::Local>::from(yesterday).date_naive().format("%Y-%m-%d")
+        ));
+        assert!(!current.exists());
+        assert_eq!(fs::read_to_string(&rotated).unwrap(), "yesterday\n");
+        assert!(dir.join(format!("archiver.{}.log", day(6))).exists());
+        assert!(!dir.join(format!("archiver.{}.log", day(8))).exists());
+        let files = archiver_log_files(&dir);
+        assert_eq!(files[0], current);
+        assert_eq!(files[1], rotated);
+        // A file written today is not rotated again.
+        fs::write(&current, "today\n").unwrap();
+        rotate_daily(&current).unwrap();
+        assert!(current.exists());
+        fs::remove_dir_all(dir).unwrap();
     }
 }

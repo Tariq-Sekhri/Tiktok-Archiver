@@ -330,10 +330,10 @@ All persistent state lives under `state/` (project root when using `cargo run`, 
 - `quality_checks.json`: persisted per-video quality-check deadlines
 - `tiktok_profile/`: persistent Chrome profile used for signed-in discovery
 - `public_downloader_profile/`: separate Chrome profile used for provider downloads
-- `archiver.log` / `archiver.previous.log`: bounded operational, error, and critical logs
+- `archiver.log` / `archiver.YYYY-MM-DD.log`: operational, error, and critical logs, one file per day for the last week
 - `diagnostic.log`: detailed diagnostics when running in dev or targeted-retry mode
 
-Logs rotate at 64 KiB and retain one previous chunk. Critical records are synced before alerting or exit; logging failures are sent to stderr instead of being silently discarded.
+Logs rotate daily: `archiver.log` holds today, earlier days are kept as `archiver.YYYY-MM-DD.log` for 7 days. Critical records are synced before alerting or exit; logging failures are sent to stderr instead of being silently discarded.
 
 ### Troubleshooting
 - If you see messages about missing cookies or config, follow the printed instructions in the terminal and rerun `cargo run login` or fix `config.yaml`.

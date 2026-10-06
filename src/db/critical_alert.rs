@@ -22,7 +22,11 @@ fn truncate(message: &str) -> String {
 
 #[cfg(windows)]
 fn windows_message_box(body: &str, title: &str) -> bool {
+    use std::os::windows::process::CommandExt;
     let mut cmd = Command::new("powershell.exe");
+    // Desktop workers have no visible owner window. Explicit foreground and
+    // topmost flags keep their blocking critical alert above the desktop UI.
+    cmd.creation_flags(0x08000000);
     cmd.env("TTA_CRITICAL_MSG", body);
     cmd.env("TTA_CRITICAL_TITLE", title);
     cmd.args([
@@ -31,7 +35,7 @@ fn windows_message_box(body: &str, title: &str) -> bool {
         "-WindowStyle",
         "Hidden",
         "-Command",
-        "Add-Type -AssemblyName System.Windows.Forms; [System.Windows.Forms.MessageBox]::Show($env:TTA_CRITICAL_MSG, $env:TTA_CRITICAL_TITLE, [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Error, [System.Windows.Forms.MessageBoxDefaultButton]::Button1, [System.Windows.Forms.MessageBoxOptions]::ServiceNotification)",
+        r#"$ErrorActionPreference='Stop'; Add-Type -TypeDefinition 'using System; using System.Runtime.InteropServices; public class CriticalAlert { [DllImport("user32.dll", CharSet=CharSet.Unicode, SetLastError=true)] public static extern int MessageBoxW(IntPtr owner, string text, string title, uint flags); }'; $result=[CriticalAlert]::MessageBoxW([IntPtr]::Zero, $env:TTA_CRITICAL_MSG, $env:TTA_CRITICAL_TITLE, 0x51010); if ($result -ne 1) { exit 1 }"#,
     ]);
     // A failed popup must leave visible evidence instead of silently resuming.
     match cmd.status() {

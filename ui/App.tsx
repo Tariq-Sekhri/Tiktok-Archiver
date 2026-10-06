@@ -445,6 +445,7 @@ export default function App() {
   const elapsed = timing.startedAt ? Math.max(0, (now - new Date(timing.startedAt).getTime()) / 1000) : undefined;
   const health = data.health;
   const healthLabel = health.status === "attention" ? "Action required"
+    : (health.consecutive_failures ?? 0) >= 10 ? "Critical check failure"
     : health.status === "blocked" ? "Downloads blocked"
     : health.status === "recovering" ? "Recovering browser"
     : health.status === "degraded" ? "Check failed" : undefined;
@@ -520,6 +521,13 @@ export default function App() {
                 >
                   {data.paused ? <Play size={16} /> : <Pause size={16} />}
                   {data.paused ? "Resume" : "Pause"}
+                </button>
+                <button
+                  disabled={busy || !data.connected || data.stopping || data.quitting || !!data.pending_mode}
+                  title="Finish the current run, then restart the archiver"
+                  onClick={() => void action("restart")}
+                >
+                  <RefreshCw size={16} /> Restart
                 </button>
                 <button
                   disabled={busy || data.quitting}
@@ -1075,6 +1083,10 @@ function Library({
                     rel="noopener noreferrer"
                     aria-label={`Open TikTok for ${v.id}`}
                     title="View on TikTok"
+                    onClick={(event) => {
+                      event.preventDefault();
+                      void openLocation("tiktok", v);
+                    }}
                   >
                     <ExternalLink size={15} />
                   </a>

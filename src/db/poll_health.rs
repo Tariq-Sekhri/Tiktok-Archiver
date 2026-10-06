@@ -7,11 +7,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::db::{atomic_write_text, critical_recovery, ensure_file, logger::Log, state_dir};
 
-// A genuine TikTok block needs prompt attention. Ordinary transient browser,
-// navigation, and filesystem failures should have room to recover on their own.
-const TIKTOK_BLOCKING_FAILURE_COUNT: u64 = 2;
-const OTHER_FAILURE_COUNT: u64 = 5;
-const BROWSER_FAILURE_COUNT: u64 = 2;
+// Desktop recovery gets ten completed failed checks before requiring attention.
+// Individual video attempts are separate from this persisted check streak.
+const CRITICAL_FAILURE_COUNT: u64 = 10;
 
 #[derive(Debug, Serialize, Deserialize, Default)]
 struct PollHealth {
@@ -48,7 +46,8 @@ impl PollHealth {
             "The last check failed. The archiver will retry; some pending videos may not have been reached.".into()
         });
         if self.consecutive_failures >= critical_failure_threshold(error) && !self.alerted {
-            self.alerted = true;
+            // Persist acknowledgement only after the popup returns OK. A
+            // worker restart while it opens must not suppress the next alert.
             self.status = "attention".into();
             self.message = Some("Repeated failures prevented a successful check. Dismiss the critical error popup to resume recovery.".into());
             true
@@ -85,11 +84,13 @@ pub fn record_poll_success() {
 }
 
 pub fn record_download_success() {
-    let state = load();
-    // A long backlog may take hours to drain. A saved video proves browser
-    // recovery immediately; unrelated discovery failures remain visible.
+    let mut state = load();
+    // A saved video proves browser progress, but cannot erase failed checks:
+    // another creator may still fail later in the same desktop run.
     if state.last_error.as_deref().is_some_and(is_browser_failure) {
-        record_poll_success();
+        state.status = "degraded".into();
+        state.message = Some("Downloads are progressing again. A successful full check is still needed to clear the failure streak.".into());
+        persist(&state);
         Log::info("browser recovery confirmed: a pending video finished downloading".into());
     }
 }
@@ -198,14 +199,8 @@ pub fn is_tiktok_slow_down_error(error: &str) -> bool {
     is_tiktok_blocking_error(error)
 }
 
-fn critical_failure_threshold(error: &str) -> u64 {
-    if is_browser_failure(error) {
-        BROWSER_FAILURE_COUNT
-    } else if is_tiktok_blocking_error(error) {
-        TIKTOK_BLOCKING_FAILURE_COUNT
-    } else {
-        OTHER_FAILURE_COUNT
-    }
+fn critical_failure_threshold(_error: &str) -> u64 {
+    CRITICAL_FAILURE_COUNT
 }
 
 fn is_tiktok_blocking_error(error: &str) -> bool {
@@ -227,22 +222,22 @@ mod tests {
     use super::*;
 
     #[test]
-    fn tiktok_blocking_errors_escalate_after_two_failures() {
+    fn tiktok_blocking_errors_escalate_after_ten_failures() {
         assert_eq!(
             critical_failure_threshold("TikTok returned HTTP 403 Forbidden"),
-            TIKTOK_BLOCKING_FAILURE_COUNT
+            CRITICAL_FAILURE_COUNT
         );
         assert_eq!(
             critical_failure_threshold("ERR_HTTP_RESPONSE_CODE_FAILURE"),
-            TIKTOK_BLOCKING_FAILURE_COUNT
+            CRITICAL_FAILURE_COUNT
         );
     }
 
     #[test]
-    fn transient_errors_need_five_consecutive_failures() {
+    fn transient_errors_need_ten_consecutive_failures() {
         assert_eq!(
             critical_failure_threshold("profile navigation timed out"),
-            OTHER_FAILURE_COUNT
+            CRITICAL_FAILURE_COUNT
         );
     }
 
@@ -255,16 +250,22 @@ mod tests {
         // The persisted state must survive a worker restart and cleanup.
         let mut restored: PollHealth =
             serde_json::from_str(&serde_json::to_string(&state).unwrap()).unwrap();
+        for _ in 2..CRITICAL_FAILURE_COUNT {
+            assert!(!restored.failure(error));
+        }
         assert!(restored.failure(error));
         assert_eq!(restored.status, "attention");
-        assert_eq!(restored.consecutive_failures, 2);
+        assert_eq!(restored.consecutive_failures, CRITICAL_FAILURE_COUNT);
+        restored.alerted = true;
         assert!(
             !restored.failure(error),
             "one alert per unresolved failure streak"
         );
         assert_eq!(restored.status, "blocked");
         let mut recovered = PollHealth::default();
-        assert!(!recovered.failure(error));
+        for _ in 1..CRITICAL_FAILURE_COUNT {
+            assert!(!recovered.failure(error));
+        }
         assert!(
             recovered.failure(error),
             "a new failure streak must alert again"
@@ -275,11 +276,11 @@ mod tests {
     fn browser_timeout_and_closed_connection_escalate_without_the_old_port_text() {
         assert_eq!(
             critical_failure_threshold("browser launch failed after Chrome cleanup: timeout"),
-            2
+            CRITICAL_FAILURE_COUNT
         );
         assert_eq!(
             critical_failure_threshold("underlying connection is closed"),
-            2
+            CRITICAL_FAILURE_COUNT
         );
     }
 }

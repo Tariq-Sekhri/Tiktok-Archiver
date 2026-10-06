@@ -361,7 +361,7 @@ main {
 .sidebar-controls .archiver-controls {
   grid-column: 1 / -1;
   display: grid;
-  grid-template-columns: 1fr 1fr;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 6px;
 }
 .sidebar-controls .archiver-controls button {
@@ -2009,7 +2009,7 @@ footer span {
   .sidebar-controls .top-actions { margin-top: 8px; }
   .sidebar-controls .archiver-controls { grid-template-columns: repeat(3, minmax(0, 1fr)); }
   .sidebar-controls .archiver-controls button { min-height: 44px; font-size: 12px; }
-  .sidebar-controls .archiver-controls button:first-child { grid-column: auto; }
+  .sidebar-controls .archiver-controls button:first-child { grid-column: 1 / -1; }
   .content {
     width: 100%;
     padding: 22px 16px calc(90px + env(safe-area-inset-bottom));

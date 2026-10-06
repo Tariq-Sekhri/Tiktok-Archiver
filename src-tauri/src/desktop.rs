@@ -796,8 +796,13 @@ fn engine_action(
                 if !has_session(&state.root) {
                     bail!("Connect TikTok first");
                 }
+                if runtime.quitting || runtime.stopping || runtime.pending.is_some() {
+                    bail!("Finish the queued operation first");
+                }
+                archiver_engine::db::tray_state::set_polling_enabled(true)?;
                 runtime.wanted_watch = true;
                 runtime.failures = 0;
+                runtime.restart_at = None;
                 request_stop(&state, &mut runtime)?;
             }
             "login" => {
@@ -1436,8 +1441,9 @@ pub fn run() {
             let check = MenuItem::with_id(app, "check", "Check now", true, None::<&str>)?;
             let pause = MenuItem::with_id(app, "pause", "Pause", true, None::<&str>)?;
             let resume = MenuItem::with_id(app, "resume", "Resume", true, None::<&str>)?;
+            let restart = MenuItem::with_id(app, "restart", "Restart", true, None::<&str>)?;
             let quit = MenuItem::with_id(app, "quit", "Quit after current check", true, None::<&str>)?;
-            let menu = Menu::with_items(app, &[&open, &check, &pause, &resume, &quit])?;
+            let menu = Menu::with_items(app, &[&open, &check, &pause, &resume, &restart, &quit])?;
             TrayIconBuilder::with_id("archiver").icon(app.default_window_icon().unwrap().clone()).tooltip("TikTok Archiver").menu(&menu).show_menu_on_left_click(false)
                 .on_menu_event(|app, event| {
                     if event.id.as_ref() == "open" { show_main(app); return; }

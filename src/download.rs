@@ -145,6 +145,9 @@ fn run_download_queue(
     }
 
     let providers = configured_providers()?;
+    // Desktop health must include failed downloads in the full check result.
+    // Drain the same queue and persist every attempt before reporting errors.
+    let mut errors = Vec::new();
     // Keep this browser separate from the signed-in TikTok session. TikTok is
     // used for discovery only; public providers receive the exact post URL.
     Log::console(format!("{} video(s) to download from {label}", queue.len()));
@@ -154,7 +157,7 @@ fn run_download_queue(
     // Only batch the first provider: choosing yt-dlp first must actually try
     // it before TTSave, and later providers remain fallbacks for that item.
     let (queue, rejected_by_ttsave) = if matches!(providers.first(), Some(DownloadProvider::TTSave)) {
-        download_queue_over_http(seen_vids, queue, providers.iter().any(|p| matches!(p, DownloadProvider::YtDlp)))?
+        download_queue_over_http(seen_vids, queue, providers.iter().any(|p| matches!(p, DownloadProvider::YtDlp)), &mut errors)?
     } else {
         (queue, std::collections::HashSet::new())
     };
@@ -186,6 +189,9 @@ fn run_download_queue(
         match download_video_from_providers(&snapshot, &item_providers) {
             Ok(()) => record_downloaded(seen_vids, source_key, *video_index, &snapshot, started)?,
             Err(error) => {
+                if !is_missing_profile_card_error(&error) {
+                    errors.push(format!("video {}: {error:#}", snapshot.id));
+                }
                 let (failures, is_pending) = if is_missing_profile_card_error(&error) {
                     let entry = &mut seen_vids.get_mut(source_key).expect("source key exists")
                         [*video_index];
@@ -234,7 +240,11 @@ fn run_download_queue(
             std::thread::sleep(BETWEEN_VIDEO_DELAY);
         }
     }
-    Ok(())
+    if errors.is_empty() || std::env::var_os("TTA_DESKTOP_CONTROL").is_none() {
+        Ok(())
+    } else {
+        Err(anyhow!("{} download(s) failed: {}", errors.len(), errors.join("\n")))
+    }
 }
 
 fn record_downloaded(
@@ -279,6 +289,7 @@ fn download_queue_over_http(
     seen_vids: &mut HashMap<String, Vec<Video>>,
     queue: Vec<(String, usize)>,
     has_fallback: bool,
+    errors: &mut Vec<String>,
 ) -> Result<(Vec<(String, usize)>, std::collections::HashSet<i64>)> {
     let mut jobs = Vec::new();
     let mut leftover = Vec::new();
@@ -351,6 +362,7 @@ fn download_queue_over_http(
                 }
                 Err(error) if error.chain().any(|cause| cause.to_string().starts_with(TTSAVE_REJECTED))
                     && !has_fallback => {
+                    errors.push(format!("video {}: {error:#}", snapshot.id));
                     // Same retry accounting as a failed browser attempt.
                     let entry = &mut seen_vids.get_mut(source_key).expect("source key exists")[*index];
                     let failures = entry.download_failed(&error);

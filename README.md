@@ -319,15 +319,38 @@ Chrome chooses an available debugging port automatically. Before launching a ses
 
 Browser startup/connection failures and TikTok blocking errors show a critical Windows popup after two consecutive failed cycles; other poll errors escalate after five. Cleanup and popup acknowledgement do not reset the failure count. The desktop shows a persistent **Downloads blocked**, **Recovering browser**, **Check failed**, or **Action required** banner, including error details, through cooldowns and restarts. A successful poll clears the warning; a durably completed download also clears browser-specific failures. Each unresolved failure streak shows one acknowledgement popup.
 
-### Running in the background (PM2)
-`ecosystem.config.cjs` is included for running the release binary under [PM2](https://pm2.keymetrics.io/):
+### Running in the background and diagnosing exits
 
-```bash
-cargo build --release
-pm2 start ecosystem.config.cjs
+The app runs as the installed Tauri desktop, with its own archiver worker. Enable
+Windows startup in Settings and leave the app in the tray. PM2 is not used for
+the desktop app.
+
+`scripts/watch-desktop.ps1` monitors the installed desktop from a separate process:
+
+```powershell
+.\scripts\watch-desktop.ps1 -Background
 ```
 
-PM2 stdout/stderr are written to `state/pm2-out.log` and `state/pm2-error.log`. Critical events are always recorded before a Windows message box is shown.
+It adopts an existing installed desktop or launches it, records every observed
+exit code, and restarts abnormal exits with a delay capped at 60 seconds. A clean
+exit is respected; the monitor waits for the next manual launch. Only one monitor
+runs per Windows session. It does not replace or build the executable.
+
+Diagnostics are local under
+`%LOCALAPPDATA%\ca.sekhrit.tiktok-archiver\diagnostics`: `lifecycle.jsonl`,
+`latest-exit.json`, desktop stdout/stderr, saved Windows Application crash events,
+and memory/handle/thread samples every 30 seconds. JSONL files rotate at 10 MiB.
+Microsoft-signed `procdump64.exe` in `diagnostics\tools` enables native crash dumps
+under `diagnostics\dumps` using unhandled-exception capture. Download it from
+[Microsoft Sysinternals](https://learn.microsoft.com/en-us/sysinternals/downloads/procdump).
+Dumps and diagnostics stay outside the repository.
+
+The installed crash monitor can be registered separately in the per-user Windows
+Run key as `TikTok Archiver Crash Monitor`, invoking the local copy of this script
+with `-Background`. It coexists with Tauri's desktop startup registration by
+adopting the desktop process. A worker message saying "Desktop app closed" means
+its stdin pipe closed; inspect Windows crash events and the monitor's exit code
+before deciding that the user intentionally exited.
 
 ### State files
 All persistent state lives under `state/` (project root when using `cargo run`, or beside the executable for release builds):

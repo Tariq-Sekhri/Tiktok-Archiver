@@ -15,6 +15,13 @@ use std::time::{Duration, Instant};
 // replacing the queue's retry, hardlink, or Discord completion handling.
 mod ytdlp;
 
+/// Desktop Story archiving: video Stories whose exact item data cannot be read
+/// fall back to the existing yt-dlp installer and disposable cookie export.
+/// Stories never enter this module's MP4 queue, retries, or Discord uploads.
+pub fn download_story_video_with_ytdlp(url: &str, id: i64, target: &Path) -> Result<u64> {
+    ytdlp::download(url, id, target)
+}
+
 const BETWEEN_VIDEO_DELAY: Duration = Duration::from_secs(12);
 const MIN_VIDEO_BYTES: u64 = 1024;
 const PROVIDER_DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(75);

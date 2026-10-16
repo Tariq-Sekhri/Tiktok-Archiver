@@ -2,3 +2,4 @@
 //! its download queue, and Discord uploads; they are archived locally only.
 pub mod model;
 pub mod identity;
+pub mod media;

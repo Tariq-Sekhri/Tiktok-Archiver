@@ -11,6 +11,7 @@
     "tauri": "tauri",
     "desktop:build": "node scripts/build-desktop.mjs",
     "test:engine": "cargo test --lib",
+    "pretest:desktop": "npm run build",
     "test:desktop": "cargo test --manifest-path src-tauri/Cargo.toml",
     "test:migration": "node --test tests/migration.test.mjs",
     "bump": "node scripts/bump.mjs"

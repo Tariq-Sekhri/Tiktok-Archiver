@@ -187,6 +187,7 @@ pub fn traverse(
         current = start;
         let mut seen: HashSet<String> = HashSet::new();
         let mut forward = 0;
+        let mut max_segments: Option<u32> = current.segment_count;
         let incomplete = |reason: &str| {
             if rewound {
                 TraversalOutcome::Partial(reason.to_string())
@@ -194,20 +195,30 @@ pub fn traverse(
                 TraversalOutcome::Partial(format!("{reason}; earlier Stories may have been skipped"))
             }
         };
+        // The progress bar is a supporting bound: fewer Stories read than it
+        // shows means some were skipped, so absence elsewhere proves nothing.
+        let finish = |rewound: bool, read: usize, segments: Option<u32>, reason: &str| match segments {
+            _ if !rewound => incomplete(reason),
+            Some(count) if (read as u32) < count => {
+                TraversalOutcome::Partial(format!("{reason}, but read {read} of {count} Stories"))
+            }
+            _ => TraversalOutcome::Complete,
+        };
         loop {
             let Some(id) = current.story_id.clone() else {
                 return Ok(incomplete("lost the current Story ID"));
             };
             if !seen.insert(id.clone()) {
-                return Ok(if rewound { TraversalOutcome::Complete } else { incomplete("viewer looped") });
+                return Ok(finish(rewound, seen.len(), max_segments, "viewer looped"));
             }
             visited.push(id);
+            max_segments = max_segments.max(current.segment_count);
             if let Err(StopTraversal::Blocked(reason)) = process(&current) {
                 return Ok(TraversalOutcome::Blocked(reason));
             }
             if let (Some(index), Some(count)) = (current.card_index, current.segment_count) {
                 if index + 1 >= count {
-                    return Ok(if rewound { TraversalOutcome::Complete } else { incomplete("reached the last Story") });
+                    return Ok(finish(rewound, seen.len(), max_segments, "reached the last Story"));
                 }
             }
             if viewer.elapsed() >= limits.deadline {
@@ -241,14 +252,14 @@ pub fn traverse(
             match change {
                 Change::Settled(next) if !next.belongs_to(creator) => {
                     // TikTok moves on to the next creator after the final Story.
-                    return Ok(if rewound { TraversalOutcome::Complete } else { incomplete("reached the last Story") });
+                    return Ok(finish(rewound, seen.len(), max_segments, "reached the last Story"));
                 }
                 Change::Settled(next) => current = next,
                 Change::Closed => {
-                    return Ok(if rewound { TraversalOutcome::Complete } else { incomplete("viewer closed after the last Story") });
+                    return Ok(finish(rewound, seen.len(), max_segments, "viewer closed after the last Story"));
                 }
                 Change::Unchanged if !current.has_next => {
-                    return Ok(if rewound { TraversalOutcome::Complete } else { incomplete("no next Story") });
+                    return Ok(finish(rewound, seen.len(), max_segments, "no next Story"));
                 }
                 Change::Unchanged => return Ok(incomplete("next Story did not load")),
             }
@@ -433,6 +444,25 @@ mod tests {
         let report = traverse(&mut viewer, "c", &Limits::default(), |_| Err(StopTraversal::Blocked("logged out".into())));
         assert_eq!(report.outcome, TraversalOutcome::Blocked("logged out".into()));
         assert_eq!(report.visited, ["1"]);
+    }
+
+    #[test]
+    fn closing_before_every_progress_segment_was_read_is_partial() {
+        struct ClosesEarly(bool, Duration);
+        impl StoryViewer for ClosesEarly {
+            fn snapshot(&mut self) -> Result<ViewerSnapshot> {
+                if self.0 {
+                    return Ok(ViewerSnapshot::default());
+                }
+                Ok(ViewerSnapshot { in_viewer: true, story_id: Some("1".into()), segment_count: Some(3), has_next: true, ..Default::default() })
+            }
+            fn previous(&mut self) -> Result<bool> { Ok(false) }
+            fn next(&mut self) -> Result<bool> { self.0 = true; Ok(true) }
+            fn wait(&mut self, d: Duration) { self.1 += d; }
+            fn elapsed(&self) -> Duration { self.1 }
+        }
+        let report = traverse(&mut ClosesEarly(false, Duration::ZERO), "c", &Limits::default(), |_| Ok(()));
+        assert!(matches!(report.outcome, TraversalOutcome::Partial(ref r) if r.contains("1 of 3")), "{:?}", report.outcome);
     }
 
     #[test]

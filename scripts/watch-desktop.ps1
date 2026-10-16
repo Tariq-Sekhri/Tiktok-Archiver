@@ -8,7 +8,10 @@ param(
 # termination still leave evidence. Clean exit (Exit app/update) is respected.
 $ErrorActionPreference = 'Stop'
 New-Item -ItemType Directory -Force -Path $Diagnostics | Out-Null
-$mutex = New-Object System.Threading.Mutex($false, 'Local\TikTokArchiverCrashMonitor')
+# Isolate development monitors while retaining the installed monitor's mutex
+# for compatibility with the existing startup entry.
+$mutexName = if ($Diagnostics -match '[\\/]development[\\/]') { 'Local\TikTokArchiverCrashMonitorDevelopment' } else { 'Local\TikTokArchiverCrashMonitor' }
+$mutex = New-Object System.Threading.Mutex($false, $mutexName)
 try { $ownsMutex = $mutex.WaitOne(0) }
 catch [System.Threading.AbandonedMutexException] { $ownsMutex = $true }
 if (!$ownsMutex) { $mutex.Dispose(); exit 0 }
@@ -26,7 +29,7 @@ function Write-Record([string]$File, $Record) {
 function Find-Desktop {
     # Worker processes use the same EXE: exclude them and match the installed path.
     $candidate = Get-CimInstance Win32_Process -Filter "Name='tiktok-archiver-desktop.exe'" |
-        Where-Object { $_.ExecutablePath -eq $Executable -and $_.CommandLine -notmatch '--archiver-worker' } |
+        Where-Object { $_.ExecutablePath -eq $Executable -and $_.CommandLine -notmatch '--archiver-(worker|monitor)' } |
         Select-Object -First 1
     if ($candidate) { Get-Process -Id $candidate.ProcessId -ErrorAction SilentlyContinue }
 }

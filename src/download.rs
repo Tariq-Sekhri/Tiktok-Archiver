@@ -76,10 +76,22 @@ fn configured_providers() -> Result<Vec<DownloadProvider>> {
 // between bounded batches; keep existing providers, hardlinks and Discord.
 pub fn continuous_queue() {
     let mut retry_after = HashMap::<i64, Instant>::new();
+    let mut loaded: Option<(Instant, Option<StoreStamp>)> = None;
     Log::info("independent download queue started".into());
     loop {
         if std::env::var_os("TTA_DESKTOP_CONTROL").is_some_and(|root|
             PathBuf::from(root).join("stop").exists()) { return; }
+        // Desktop: re-parsing the multi-MB video store every second kept the
+        // disk busy while idle. Reload only when the store changes, a retry
+        // deadline expires, or the fallback interval picks up external files.
+        let stamp = store_stamp();
+        let retry_due = retry_after.values().any(|deadline| *deadline <= Instant::now());
+        if !retry_due && loaded.as_ref().is_some_and(|(at, previous)|
+            *previous == stamp && at.elapsed() < IDLE_QUEUE_RELOAD) {
+            std::thread::sleep(Duration::from_secs(1));
+            continue;
+        }
+        loaded = Some((Instant::now(), stamp));
         let result = (|| -> Result<()> {
             let mut seen = crate::db::video::load_all()?;
             let before_links = seen.clone();
@@ -106,6 +118,14 @@ pub fn continuous_queue() {
         if let Err(error) = result { Log::error(format!("independent download queue: {error:#}")); }
         std::thread::sleep(Duration::from_secs(1));
     }
+}
+
+const IDLE_QUEUE_RELOAD: Duration = Duration::from_secs(30);
+type StoreStamp = (Option<std::time::SystemTime>, u64);
+
+fn store_stamp() -> Option<StoreStamp> {
+    let metadata = fs::metadata(crate::db::video::videos_file().ok()?).ok()?;
+    Some((metadata.modified().ok(), metadata.len()))
 }
 
 /// Manual desktop requests become durable Pending state without stopping discovery.
@@ -826,7 +846,9 @@ fn validate_mp4(path: &Path, bytes: u64) -> Result<()> {
             "downloaded response is only {bytes} bytes, expected a video"
         ));
     }
-    let header = fs::read(path)?.into_iter().take(64).collect::<Vec<_>>();
+    // Desktop: read only the header instead of the whole video for this check.
+    let mut header = Vec::with_capacity(64);
+    std::io::Read::read_to_end(&mut std::io::Read::take(fs::File::open(path)?, 64), &mut header)?;
     if !looks_like_mp4(&header) {
         return Err(anyhow!("downloaded response is not an MP4 container"));
     }
@@ -851,22 +873,32 @@ fn link_video_to(source: PathBuf, target: PathBuf, id: i64) -> Result<()> {
 }
 
 fn find_existing_file_for_id(id: i64) -> Result<Option<PathBuf>> {
+    find_existing_file_in(&download_folders()?, id)
+}
+
+// Desktop: propagate_hardlinks lists folders once per pass rather than
+// reloading config and rescanning the archive root for every pending ID.
+fn download_folders() -> Result<Vec<PathBuf>> {
     let download_root = PathBuf::from(crate::db::config::load_config()?.download_dir);
     if !download_root.is_dir() {
-        return Ok(None);
+        return Ok(Vec::new());
     }
-    let file_name = format!("{id}.{VIDEO_EXT}");
+    let mut folders = Vec::new();
     for entry in fs::read_dir(download_root)? {
         let path = entry?.path();
-        if !path.is_dir() {
-            continue;
-        }
-        let candidate = path.join(&file_name);
-        if candidate.is_file() {
-            return Ok(Some(candidate));
+        if path.is_dir() {
+            folders.push(path);
         }
     }
-    Ok(None)
+    Ok(folders)
+}
+
+fn find_existing_file_in(folders: &[PathBuf], id: i64) -> Result<Option<PathBuf>> {
+    let file_name = format!("{id}.{VIDEO_EXT}");
+    Ok(folders
+        .iter()
+        .map(|folder| folder.join(&file_name))
+        .find(|candidate| candidate.is_file()))
 }
 
 fn existing_video_path(video: &Video) -> Result<Option<PathBuf>> {
@@ -886,8 +918,14 @@ fn propagate_hardlinks(seen_vids: &mut HashMap<String, Vec<Video>>) -> Result<()
         .collect::<std::collections::HashSet<_>>()
         .into_iter()
         .collect();
+    if ids.is_empty() {
+        return Ok(());
+    }
+    let folders = download_folders()?;
     for id in ids {
-        propagate_hardlinks_for_id(seen_vids, id)?;
+        if let Some(source) = find_existing_file_in(&folders, id)? {
+            link_existing_source(seen_vids, id, source)?;
+        }
     }
     Ok(())
 }
@@ -896,6 +934,14 @@ fn propagate_hardlinks_for_id(seen_vids: &mut HashMap<String, Vec<Video>>, id: i
     let Some(source) = find_existing_file_for_id(id)? else {
         return Ok(());
     };
+    link_existing_source(seen_vids, id, source)
+}
+
+fn link_existing_source(
+    seen_vids: &mut HashMap<String, Vec<Video>>,
+    id: i64,
+    source: PathBuf,
+) -> Result<()> {
     for videos in seen_vids.values_mut() {
         for video in videos.iter_mut() {
             if video.id != id {

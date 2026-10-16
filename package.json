@@ -12,7 +12,8 @@
     "desktop:build": "node scripts/build-desktop.mjs",
     "test:engine": "cargo test --lib",
     "test:desktop": "cargo test --manifest-path src-tauri/Cargo.toml",
-    "test:migration": "node --test tests/migration.test.mjs"
+    "test:migration": "node --test tests/migration.test.mjs",
+    "bump": "node scripts/bump.mjs"
   },
   "dependencies": {
     "@tauri-apps/api": "^2",
@@ -26,6 +27,7 @@
     "@types/react": "^19",
     "@types/react-dom": "^19",
     "@vitejs/plugin-react": "^4",
+    "playwright-core": "^1.64.0",
     "prettier": "^3.9.9",
     "typescript": "~5.8.3",
     "vite": "^6",

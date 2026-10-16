@@ -28,6 +28,14 @@ pub struct Config {
     // Missing entries preserve uploads from existing desktop and legacy configs.
     #[serde(default)]
     pub discord_source_enabled: HashMap<String, bool>,
+    // Desktop reusable webhook choices; destinations still store resolved URLs
+    // so the worker retains its existing routing and queue behavior.
+    #[serde(default)]
+    pub discord_saved_webhooks: Vec<SavedWebhook>,
+    // Desktop imports existing destination URLs once. Remember completion so
+    // removing a reusable choice does not recreate it on the next page visit.
+    #[serde(default)]
+    pub discord_saved_webhooks_migrated: bool,
     #[serde(default = "default_discord_max_upload_bytes")]
     pub discord_max_upload_bytes: u64,
     // Desktop custom check schedules. The built-in Normal schedule is implicit
@@ -44,6 +52,13 @@ pub struct TrackingSchedule {
     pub id: String,
     pub name: String,
     pub interval_minutes: u32,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct SavedWebhook {
+    pub id: String,
+    pub name: String,
+    pub webhook_url: String,
 }
 
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -128,6 +143,20 @@ mod interval_tests {
         config.poll_interval_minutes = 10;
         let saved = serde_yaml::to_string(&config).unwrap();
         assert_eq!(serde_yaml::from_str::<Config>(&saved).unwrap().poll_interval_minutes, 10);
+    }
+
+    #[test]
+    fn saved_webhooks_round_trip_and_old_configs_default_to_empty() {
+        let mut config: Config = serde_json::from_str(r#"{"accounts":[],"download_dir":"downloads"}"#).unwrap();
+        assert!(config.discord_saved_webhooks.is_empty());
+        config.discord_saved_webhooks.push(super::SavedWebhook {
+            id: "archive".into(), name: "Archive".into(), webhook_url: "placeholder".into(),
+        });
+        let saved = serde_yaml::to_string(&config).unwrap();
+        let reloaded: Config = serde_yaml::from_str(&saved).unwrap();
+        assert_eq!(reloaded.discord_saved_webhooks[0].name, "Archive");
+        assert_eq!(reloaded.discord_saved_webhooks[0].webhook_url, "placeholder");
+        assert!(reloaded.discord_uploads.is_empty());
     }
 
     #[test]

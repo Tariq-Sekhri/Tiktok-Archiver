@@ -275,6 +275,29 @@ fn config(root: &Path) -> Result<Config> {
         root.join("config.yaml"),
     )?)?)
 }
+/// Refreshes the development copy from the installed app: settings, notes, and
+/// top-level JSON state (seen videos, uploads, cookies). Logs, backups, browser
+/// profiles, and diagnostics stay out; the videos folder is referenced, not copied.
+fn clone_installed_data(installed: &Path, dev: &Path) -> Result<()> {
+    if !installed.join("config.yaml").exists() {
+        return Ok(());
+    }
+    fs::create_dir_all(dev.join("state"))?;
+    for name in ["config.yaml", "desktop.json", "todo-notes.txt"] {
+        if installed.join(name).exists() {
+            fs::copy(installed.join(name), dev.join(name)).with_context(|| format!("copy {name}"))?;
+        }
+    }
+    for entry in fs::read_dir(installed.join("state"))? {
+        let path = entry?.path();
+        if path.is_file() && path.extension().is_some_and(|ext| ext == "json") {
+            fs::copy(&path, dev.join("state").join(path.file_name().unwrap()))
+                .with_context(|| format!("copy {}", path.display()))?;
+        }
+    }
+    Ok(())
+}
+
 fn has_session(root: &Path) -> bool {
     read_json(&root.join("state/saved_cookies.json"))
         .ok()
@@ -450,6 +473,51 @@ fn log_line(app: &AppHandle, worker_pid: u32, line: String) {
     drop(runtime);
     let _ = app.emit("archiver-activity", item);
 }
+// Workers and everything they launch (Chrome, yt-dlp) join one kill-on-close job.
+// The desktop holds the only job handle, so Windows terminates the whole worker
+// tree whenever the desktop exits for any reason: close, crash, update or kill.
+#[cfg(windows)]
+fn bind_worker_to_desktop(child: &Child) -> Result<()> {
+    use std::os::windows::io::AsRawHandle;
+    use std::sync::OnceLock;
+    use windows_sys::Win32::System::JobObjects::{
+        AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
+        SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+        JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+    };
+    // Stored as an address because raw handles are not Send; never closed.
+    static WORKER_JOB: OnceLock<usize> = OnceLock::new();
+    let job = *WORKER_JOB.get_or_init(|| unsafe {
+        let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+        if job.is_null() {
+            return 0;
+        }
+        let mut limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+        limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        let configured = SetInformationJobObject(
+            job,
+            JobObjectExtendedLimitInformation,
+            &limits as *const _ as *const _,
+            std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+        );
+        if configured == 0 {
+            return 0;
+        }
+        job as usize
+    });
+    if job == 0 {
+        bail!("Could not create the archiver worker job");
+    }
+    let assigned =
+        unsafe { AssignProcessToJobObject(job as _, child.as_raw_handle() as _) };
+    if assigned == 0 {
+        bail!(
+            "Could not tie the archiver worker to this app: {}",
+            std::io::Error::last_os_error()
+        );
+    }
+    Ok(())
+}
 fn start_child(app: &AppHandle, runtime: &mut Runtime, job: Job) -> Result<()> {
     let state = app.state::<Desktop>();
     let control = state.root.join("control");
@@ -473,6 +541,12 @@ fn start_child(app: &AppHandle, runtime: &mut Runtime, job: Job) -> Result<()> {
         cmd.creation_flags(0x08000000);
     }
     let mut child = cmd.spawn().context("Could not start the archiver worker")?;
+    #[cfg(windows)]
+    if let Err(error) = bind_worker_to_desktop(&child) {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(error);
+    }
     if job.mode == "login"
         && read_json(&state.root.join("state/saved_cookies.json"))?
             .get("cookies")
@@ -795,12 +869,16 @@ fn save_preferences(
         if value.setup_complete && !has_session(&state.root) {
             bail!("Save your TikTok session before finishing setup");
         }
-        if autostart {
-            app.autolaunch().enable()
-        } else {
-            app.autolaunch().disable()
+        // Dev shares the installed app's startup entry name; never repoint it
+        // at the development executable.
+        if !cfg!(debug_assertions) {
+            if autostart {
+                app.autolaunch().enable()
+            } else {
+                app.autolaunch().disable()
+            }
+            .map_err(|e| anyhow!(e.to_string()))?;
         }
-        .map_err(|e| anyhow!(e.to_string()))?;
         let old_visible = state.prefs.lock().unwrap().visible_browser;
         atomic_write_text(
             &state.root.join("desktop.json"),
@@ -1519,13 +1597,18 @@ pub(crate) fn cancel_update(app: &AppHandle) {
 }
 
 pub fn run() {
-    let builder = tauri::Builder::default()
+    let builder = tauri::Builder::default();
+    // Dev runs alongside the installed app (as in Time Tracker); with a shared
+    // identifier the single-instance lock would hand dev launches to it.
+    #[cfg(not(debug_assertions))]
+    let builder = builder
         .plugin(tauri_plugin_single_instance::init(|app, args, _| {
             if args.iter().any(|arg| arg == "--browser-dev") {
                 let _ = crate::browser_dev::start(app.clone(), &app.state::<Desktop>().root);
             }
             show_main(app);
-        }))
+        }));
+    let builder = builder
         .plugin(tauri_plugin_autostart::init(tauri_plugin_autostart::MacosLauncher::LaunchAgent, Some(vec!["--background"])))
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
@@ -1533,10 +1616,27 @@ pub fn run() {
         .plugin(tauri_plugin_notification::init())
         .manage(crate::updates::Updates::default())
         .setup(|app| {
-            let root = if cfg!(debug_assertions) { app.path().app_local_data_dir()?.join("development") } else { app.path().app_local_data_dir()? };
+            let installed = app.path().app_local_data_dir()?;
+            let root = if cfg!(debug_assertions) { installed.join("development") } else { installed.clone() };
+            // Like Time Tracker's app.db -> apptest.db, each dev launch starts from
+            // a fresh copy of the installed app's settings and state. The copied
+            // config keeps the real videos folder, so the library is the real one.
+            if cfg!(debug_assertions) {
+                if let Err(error) = clone_installed_data(&installed, &root) {
+                    eprintln!("Could not copy installed data into development: {error:#}");
+                }
+            }
             fs::create_dir_all(root.join("state"))?; fs::create_dir_all(root.join("control"))?;
             // Only this desktop process and its children see the path overrides.
             std::env::set_var("TTA_DATA_DIR", &root);
+            // The monitor relaunches its executable after a non-zero exit, which
+            // would restart a stopped dev build. Dev crashes print to the terminal.
+            #[cfg(windows)]
+            if !cfg!(debug_assertions) {
+                if let Err(error) = crate::monitor::start(&root) {
+                    archiver_engine::db::logger::Log::error(format!("Diagnostics monitor unavailable: {error:#}"));
+                }
+            }
             let path = root.join("config.yaml");
             if !path.exists() {
                 let downloads = if cfg!(debug_assertions) { root.join("downloads") } else { app.path().video_dir()?.join("TikTok Archiver") };
@@ -1545,6 +1645,9 @@ pub fn run() {
             }
             let prefs: Preferences = if root.join("desktop.json").exists() { serde_json::from_reader(fs::File::open(root.join("desktop.json"))?)? } else { Preferences::default() };
             let mut runtime = Runtime::default(); runtime.last_success = last_successful_check(&root); runtime.run_durations = recent_run_durations(&root); runtime.wanted_watch = prefs.setup_complete && prefs.watcher_enabled && has_session(&root);
+            // Dev shares the real videos folder and Discord webhooks with the
+            // installed app, so it only runs when started from the UI.
+            if cfg!(debug_assertions) { runtime.wanted_watch = false; }
             app.asset_protocol_scope().allow_directory(config(&root)?.download_dir, true)?;
             let show = !std::env::args().any(|s| s == "--background") || !prefs.setup_complete;
             app.manage(Desktop { root, prefs: Mutex::new(prefs), runtime: Mutex::new(runtime), write_lock: Mutex::new(()), library: Mutex::new(None), resolution_scan: Mutex::new(ResolutionScan { last_scan: None, cursor: 0 }) });

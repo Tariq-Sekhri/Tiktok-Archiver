@@ -409,6 +409,8 @@ export default function App() {
         ...s.config,
         discord_uploads: value.discord_uploads,
         discord_source_enabled: value.discord_source_enabled,
+        discord_saved_webhooks: value.discord_saved_webhooks,
+        discord_saved_webhooks_migrated: value.discord_saved_webhooks_migrated,
         discord_max_upload_bytes: value.discord_max_upload_bytes,
       } }), persistConfig);
       void refresh();
@@ -495,9 +497,7 @@ export default function App() {
   const health = data.health;
   const healthLabel = health.status === "attention" ? "Action required"
     : (health.consecutive_failures ?? 0) >= 10 ? "Critical check failure"
-    : health.status === "blocked" ? "Downloads blocked"
-    : health.status === "recovering" ? "Recovering browser"
-    : health.status === "degraded" ? "Check failed" : undefined;
+    : undefined;
   const runnerState = data.quitting
     ? "Exiting"
     : data.stopping
@@ -1715,6 +1715,8 @@ function Creators({
     </>
   );
 }
+const DISCORD_WEBHOOK = /^https:\/\/(discord\.com|discordapp\.com)\/api\/webhooks\/[^\s/]+\/[^\s]+$/;
+const sourceName = (source: string) => source === "favorite" ? "My Favorites" : `@${source}`;
 function Discord({
   data,
   busy,
@@ -1732,14 +1734,28 @@ function Discord({
           })),
     ),
   );
-  const [adding, setAdding] = useState(false);
-  const [newWebhook, setNewWebhook] = useState("");
-  const [newSource, setNewSource] = useState("");
-  const [newNickname, setNewNickname] = useState("");
+  const [savedWebhooks, setSavedWebhooks] = useState(() => {
+    const saved = [...(data.config.discord_saved_webhooks ?? [])];
+    if (data.config.discord_saved_webhooks_migrated) return saved;
+    const urls = new Set(saved.map((row) => row.webhook_url.trim()));
+    for (const row of draft) {
+      const url = row.webhook_url.trim();
+      if (urls.has(url)) continue;
+      urls.add(url);
+      saved.push({ id: crypto.randomUUID(), name: row.nickname?.trim() || `Webhook ${saved.length + 1}`, webhook_url: url });
+    }
+    return saved;
+  });
   const [sourceEnabled, setSourceEnabled] = useState<Record<string, boolean>>(
     () => ({ ...data.config.discord_source_enabled }),
   );
-  const [collapsedSources, setCollapsedSources] = useState<Record<string, boolean>>({});
+  // Start compact: the webhook list only opens by itself when it is empty.
+  const [webhooksOpen, setWebhooksOpen] = useState(() => !savedWebhooks.length);
+  const [openSources, setOpenSources] = useState<Record<string, boolean>>({});
+  const [linkSource, setLinkSource] = useState("");
+  const [linkWebhook, setLinkWebhook] = useState("");
+  const [newName, setNewName] = useState("");
+  const [newUrl, setNewUrl] = useState("");
   const [autosaveError, setAutosaveError] = useState("");
   const settings = {
     discord_uploads: draft.reduce<Config["discord_uploads"]>(
@@ -1749,12 +1765,18 @@ function Discord({
       }, {},
     ),
     discord_source_enabled: sourceEnabled,
+    discord_saved_webhooks: savedWebhooks.map((row) => ({ ...row, name: row.name.trim(), webhook_url: row.webhook_url.trim() })),
+    discord_saved_webhooks_migrated: true,
   };
-  const validDiscordSettings = draft.every((row) =>
-    /^https:\/\/(discord\.com|discordapp\.com)\/api\/webhooks\/[^\s/]+\/[^\s]+$/.test(row.webhook_url.trim()),
+  const validDiscordSettings = savedWebhooks.every((row) => row.name.trim()) && [...draft, ...savedWebhooks].every((row) =>
+    DISCORD_WEBHOOK.test(row.webhook_url.trim()),
   );
   const signature = JSON.stringify(settings);
-  const observedSettings = useRef(signature);
+  // Compare against persisted choices so the first migration autosaves too.
+  const observedSettings = useRef(JSON.stringify({ ...settings,
+    discord_saved_webhooks: data.config.discord_saved_webhooks ?? [],
+    discord_saved_webhooks_migrated: data.config.discord_saved_webhooks_migrated ?? false,
+  }));
   const pendingSettings = useRef<typeof settings | null>(null);
   const latestSettings = useRef(settings);
   const latestValid = useRef(validDiscordSettings);
@@ -1800,6 +1822,61 @@ function Discord({
       ...draft.map((destination) => destination.source),
     ]),
   ];
+  const savedFor = (url: string) => savedWebhooks.find((row) => row.webhook_url.trim() === url.trim());
+  const usersOf = (url: string) => draft.filter((row) => row.webhook_url.trim() === url.trim());
+  const attached = (source: string, url: string) =>
+    draft.some((row) => row.source === source && row.webhook_url.trim() === url.trim());
+  const usable = savedWebhooks.filter((row) => row.name.trim() && DISCORD_WEBHOOK.test(row.webhook_url.trim()));
+  // Linking is an explicit choice to send, so new destinations start on.
+  const attach = (source: string, webhook: { name: string; webhook_url: string }) => {
+    const webhook_url = webhook.webhook_url.trim();
+    if (!attached(source, webhook_url)) {
+      setDraft((current) => [...current, { key: crypto.randomUUID(), source, webhook_url, nickname: webhook.name.trim(), enabled: true }]);
+    }
+    setOpenSources((current) => ({ ...current, [source]: true }));
+  };
+  const updateWebhook = (id: string, change: { name?: string; webhook_url?: string }) => {
+    const webhook = savedWebhooks.find((row) => row.id === id);
+    if (!webhook) return;
+    setSavedWebhooks(savedWebhooks.map((row) => row.id === id ? { ...row, ...change } : row));
+    // Destinations store resolved URLs for the worker, so keep them in step.
+    setDraft(draft.map((row) => row.webhook_url.trim() === webhook.webhook_url.trim()
+      ? { ...row, webhook_url: change.webhook_url ?? row.webhook_url, nickname: change.name ?? row.nickname }
+      : row));
+  };
+  const removeWebhook = async (id: string) => {
+    const webhook = savedWebhooks.find((row) => row.id === id);
+    if (!webhook) return;
+    const users = usersOf(webhook.webhook_url);
+    if (users.length && !(await confirm(
+      `Remove "${webhook.name || "this webhook"}"? It also stops uploads to it from ${users.length === 1 ? "1 source" : `${users.length} sources`}.`,
+      { title: "Remove webhook", kind: "warning" },
+    ))) return;
+    setSavedWebhooks((current) => current.filter((row) => row.id !== id));
+    setDraft((current) => current.filter((row) => row.webhook_url.trim() !== webhook.webhook_url.trim()));
+  };
+  const newValid = DISCORD_WEBHOOK.test(newUrl.trim());
+  const createWebhook = () => {
+    if (!newValid) return undefined;
+    const url = newUrl.trim();
+    const existing = savedFor(url);
+    const webhook = existing ?? { id: crypto.randomUUID(), name: newName.trim() || `Webhook ${savedWebhooks.length + 1}`, webhook_url: url };
+    if (!existing) setSavedWebhooks((current) => [...current, webhook]);
+    setNewName("");
+    setNewUrl("");
+    return webhook;
+  };
+  const creatingInLink = linkWebhook === "new";
+  const linkReady = !!linkSource && (creatingInLink ? newValid : !!linkWebhook);
+  const newWebhookFields = (
+    <>
+      <input className="dc-name" value={newName} placeholder="Name" aria-label="New webhook name" onChange={(event) => setNewName(event.target.value)} />
+      <input className="dc-url" value={newUrl} placeholder="https://discord.com/api/webhooks/..." aria-label="New webhook URL" type="url" autoComplete="off" spellCheck={false} onChange={(event) => setNewUrl(event.target.value)} />
+    </>
+  );
+  const groups = sources.filter((source) => draft.some((row) => row.source === source));
+  const allOpen = groups.length > 0 && groups.every((source) => openSources[source]);
+  const anyOn = groups.some((source) => sourceEnabled[source] ?? true);
   return (
     <>
       <div className="page-heading">
@@ -1807,271 +1884,174 @@ function Discord({
           <h1>Send to Discord</h1>
         </div>
       </div>
-      <Section
-        title="Upload destinations"
-        description="Manage webhooks by creator. The creator switch pauses all their uploads and remembers each webhook's setting."
-      >
-        <button disabled={busy || adding} onClick={() => setAdding(true)}>
-          <Plus size={16} /> Add destination
-        </button>
-        {adding && (
-          <form
-            className="discord-add"
-            onSubmit={(event) => {
-              event.preventDefault();
-              const webhook_url = newWebhook.trim();
-              if (!webhook_url || !newSource) return;
-              if (
-                !draft.some(
-                  (row) =>
-                    row.source === newSource && row.webhook_url === webhook_url,
-                )
-              ) {
-                setDraft([
-                  ...draft,
-                  {
-                    key: crypto.randomUUID(),
-                    source: newSource,
-                    webhook_url,
-                    nickname: newNickname.trim(),
-                    enabled: false,
-                  },
-                ]);
-              }
-              setNewWebhook("");
-              setNewSource("");
-              setNewNickname("");
-              setAdding(false);
-            }}
-          >
-            <label className="field">
-              <span>Nickname</span>
-              <input
-                value={newNickname}
-                placeholder="e.g. Archive channel"
-                onChange={(event) => setNewNickname(event.target.value)}
-              />
-            </label>
-            <label className="field">
-              <span>Webhook URL</span>
-              <input
-                type="url"
-                autoComplete="off"
-                autoFocus
-                required
-                value={newWebhook}
-                onChange={(event) => setNewWebhook(event.target.value)}
-              />
-            </label>
-            <label className="field">
-              <span>Source</span>
-              <select
-                required
-                value={newSource}
-                onChange={(event) => setNewSource(event.target.value)}
-              >
-                <option value="" disabled>
-                  Choose a creator or Favorites
-                </option>
-                {sources.map((source) => (
-                  <option key={source} value={source}>
-                    {source === "favorite" ? "My Favorites" : `@${source}`}
-                  </option>
-                ))}
-              </select>
-            </label>
-            <div className="discord-actions">
-              <button
-                className="primary"
-                type="submit"
-                disabled={busy || !newWebhook.trim() || !newSource}
-              >
-                <Plus size={16} /> Add
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  setAdding(false);
-                  setNewWebhook("");
-                  setNewSource("");
-                  setNewNickname("");
-                }}
-              >
-                Cancel
-              </button>
-            </div>
-          </form>
-        )}
-        {!draft.length && !adding && (
-          <p className="hint">
-            No destinations yet. Add one to send a creator’s videos or Favorites
-            to Discord.
+      <section className="panel dc-panel">
+        <form
+          className="dc-link"
+          onSubmit={(event) => {
+            event.preventDefault();
+            if (!linkReady) return;
+            const webhook = creatingInLink ? createWebhook() : savedWebhooks.find((row) => row.id === linkWebhook);
+            if (!webhook) return;
+            attach(linkSource, webhook);
+            setLinkWebhook("");
+          }}
+        >
+          <select value={linkSource} aria-label="Source" onChange={(event) => setLinkSource(event.target.value)}>
+            <option value="" disabled>Send from...</option>
+            {sources.map((source) => <option key={source} value={source}>{sourceName(source)}</option>)}
+          </select>
+          <ArrowRight size={14} className="dc-arrow" aria-hidden="true" />
+          <select value={linkWebhook} aria-label="Webhook" onChange={(event) => setLinkWebhook(event.target.value)}>
+            <option value="" disabled>To webhook...</option>
+            {usable.map((row) => (
+              <option key={row.id} value={row.id} disabled={!!linkSource && attached(linkSource, row.webhook_url)}>{row.name}</option>
+            ))}
+            <option value="new">+ New webhook...</option>
+          </select>
+          {creatingInLink && newWebhookFields}
+          <button className="primary" type="submit" disabled={busy || !linkReady}><Plus size={14} /> Link</button>
+        </form>
+        {(autosaveError || !validDiscordSettings) && (
+          <p className="warning-text dc-warning" role="alert">
+            {autosaveError || "Each webhook needs a name and a complete Discord webhook URL before changes save."}
+            {autosaveError && <button className="dc-text-button" disabled={!validDiscordSettings} onClick={() => flushDiscordSettings()}>Retry</button>}
           </p>
         )}
-        {sources
-          .filter((source) => draft.some((row) => row.source === source))
-          .map((source) => {
-            const destinations = draft.filter((row) => row.source === source);
-            const enabled = sourceEnabled[source] ?? true;
-            const collapsed = collapsedSources[source] ?? true;
-            const sourceLabel =
-              source === "favorite" ? "My Favorites" : `@${source}`;
-            return (
-              <div className="discord-group" key={source}>
-                <div className="discord-group-heading">
-                  <button
-                    type="button"
-                    className="discord-group-collapse"
-                    aria-label={`${collapsed ? "Expand" : "Collapse"} ${sourceLabel} webhooks`}
-                    aria-expanded={!collapsed}
-                    aria-controls={`discord-destinations-${source}`}
-                    title={collapsed ? "Expand webhooks" : "Collapse webhooks"}
-                    onClick={() => setCollapsedSources((current) => ({
-                      ...current,
-                      [source]: !collapsed,
-                    }))}
-                  >
-                    <ChevronRight size={18} />
-                    <span className="discord-group-label">
-                      <strong>{sourceLabel}</strong>
-                      <small>{`${destinations.filter((row) => row.enabled).length} of ${destinations.length} webhooks enabled${enabled ? "" : " · Uploads paused"}`}</small>
-                    </span>
-                  </button>
-                  <Toggle
-                    label={sourceLabel}
-                    switchOnly
-                    checked={enabled}
-                    disabled={busy}
-                    onChange={(value) =>
-                      setSourceEnabled({ ...sourceEnabled, [source]: value })
-                    }
-                  />
-                  <button
-                    disabled={busy || adding}
-                    onClick={() => {
-                      setNewSource(source);
-                      setAdding(true);
-                    }}
-                  >
-                    <Plus size={16} /> Add webhook
-                  </button>
-                </div>
-                <div
-                  className="discord-destinations"
-                  id={`discord-destinations-${source}`}
-                  hidden={collapsed}
+      </section>
+      <section className="panel dc-panel">
+        <div className="dc-bar">
+          <h2>Sources <small>{groups.length}</small></h2>
+          {groups.length > 0 && (
+            <span className="dc-row">
+              {groups.length > 1 && (
+                <button className="dc-text-button" onClick={() => setOpenSources(Object.fromEntries(groups.map((source) => [source, !allOpen])))}>
+                  {allOpen ? "Collapse all" : "Expand all"}
+                </button>
+              )}
+              {/* Master switch: flips every source switch; each webhook keeps its own setting. */}
+              <Toggle label="Send all sources to Discord" switchOnly checked={anyOn} disabled={busy}
+                onChange={(value) => setSourceEnabled({ ...sourceEnabled, ...Object.fromEntries(groups.map((source) => [source, value])) })} />
+            </span>
+          )}
+        </div>
+        {!groups.length && <p className="hint dc-empty">Nothing is sent yet. Pick a creator or Favorites above and link a webhook.</p>}
+        {groups.map((source) => {
+          const destinations = draft.filter((row) => row.source === source);
+          const enabled = sourceEnabled[source] ?? true;
+          const open = openSources[source] ?? false;
+          const label = sourceName(source);
+          const available = usable.filter((row) => !attached(source, row.webhook_url));
+          return (
+            <div className={`dc-group${enabled ? "" : " is-paused"}`} key={source}>
+              <div className="dc-row dc-head">
+                <button
+                  type="button"
+                  className="dc-toggle"
+                  aria-expanded={open}
+                  aria-controls={`dc-${source}`}
+                  onClick={() => setOpenSources((current) => ({ ...current, [source]: !open }))}
                 >
-                  {destinations.map((row, index) => {
-                    return (
-                      <div className="discord-row" key={row.key}>
-                        <Toggle
-                          label={row.nickname?.trim() || `Webhook ${index + 1}`}
-                          description={
-                            enabled ? undefined : "Paused by creator switch"
-                          }
-                          checked={row.enabled}
-                          disabled={busy}
-                          onChange={(enabled) =>
-                            setDraft(
-                              draft.map((item) =>
-                                item.key === row.key
-                                  ? { ...item, enabled }
-                                  : item,
-                              ),
-                            )
-                          }
-                        />
-                        <details className="discord-edit">
-                          <summary>Edit webhook</summary>
-                          <label className="field">
-                            <span>Nickname</span>
-                            <input
-                              value={row.nickname ?? ""}
-                              placeholder={`Webhook ${index + 1}`}
-                              onChange={(event) =>
-                                setDraft(
-                                  draft.map((item) =>
-                                    item.key === row.key
-                                      ? {
-                                          ...item,
-                                          nickname: event.target.value,
-                                        }
-                                      : item,
-                                  ),
-                                )
-                              }
-                            />
-                          </label>
-                          <label className="field">
-                            <span>Webhook URL</span>
-                            <input
-                              type="text"
-                              autoComplete="off"
-                              value={row.webhook_url}
-                              onChange={(e) =>
-                                setDraft(
-                                  draft.map((item) =>
-                                    item.key === row.key
-                                      ? { ...item, webhook_url: e.target.value }
-                                      : item,
-                                  ),
-                                )
-                              }
-                            />
-                          </label>
-                          <div className="discord-actions">
-                            <label className="field">
-                              <span>Source</span>
-                              <select
-                                value={row.source}
-                                onChange={(event) =>
-                                  setDraft(
-                                    draft.map((item) =>
-                                      item.key === row.key
-                                        ? {
-                                            ...item,
-                                            source: event.target.value,
-                                          }
-                                        : item,
-                                    ),
-                                  )
-                                }
-                              >
-                                {sources.map((source) => (
-                                  <option key={source} value={source}>
-                                    {source === "favorite"
-                                      ? "My Favorites"
-                                      : `@${source}`}
-                                  </option>
-                                ))}
-                              </select>
-                            </label>
-                            <button
-                              aria-label="Remove destination"
-                              onClick={() =>
-                                setDraft(
-                                  draft.filter((item) => item.key !== row.key),
-                                )
-                              }
-                            >
-                              <Trash2 size={16} /> Remove
-                            </button>
-                          </div>
-                        </details>
-                      </div>
-                    );
-                  })}
-                </div>
+                  <ChevronRight size={14} />
+                  <strong>{label}</strong>
+                </button>
+                <span className="dc-chips">
+                  {!open && destinations.map((row) => (
+                    <span key={row.key} className={`dc-chip${row.enabled && enabled ? " is-on" : ""}`}>
+                      {savedFor(row.webhook_url)?.name || row.nickname?.trim() || "Unsaved"}
+                    </span>
+                  ))}
+                  {!enabled && <span className="dc-paused">Paused</span>}
+                </span>
+                <Toggle label={`Send ${label} to Discord`} switchOnly checked={enabled} disabled={busy}
+                  onChange={(value) => setSourceEnabled({ ...sourceEnabled, [source]: value })} />
+              </div>
+              <div className="dc-children" id={`dc-${source}`} hidden={!open}>
+                {destinations.map((row) => {
+                  const saved = savedFor(row.webhook_url);
+                  const name = saved?.name || row.nickname?.trim() || "Unsaved webhook";
+                  return (
+                    <div className="dc-row" key={row.key}>
+                      <Toggle label={`Send ${label} to ${name}`} switchOnly checked={row.enabled} disabled={busy}
+                        onChange={(value) => setDraft(draft.map((item) => item.key === row.key ? { ...item, enabled: value } : item))} />
+                      <select
+                        className="dc-swap"
+                        aria-label={`Webhook for ${label}`}
+                        value={saved?.id ?? ""}
+                        onChange={(event) => {
+                          const next = savedWebhooks.find((item) => item.id === event.target.value);
+                          if (next) setDraft(draft.map((item) => item.key === row.key ? { ...item, webhook_url: next.webhook_url.trim(), nickname: next.name.trim() } : item));
+                        }}
+                      >
+                        {!saved && <option value="">{name}</option>}
+                        {usable.map((item) => (
+                          <option key={item.id} value={item.id} disabled={item.id !== saved?.id && attached(source, item.webhook_url)}>{item.name}</option>
+                        ))}
+                      </select>
+                      {!enabled && <small className="dc-muted">Paused by source</small>}
+                      {!saved && (
+                        <button className="dc-text-button" title="Add this URL to your webhooks so other sources can reuse it"
+                          onClick={() => setSavedWebhooks([...savedWebhooks, { id: crypto.randomUUID(), name: name === "Unsaved webhook" ? `Webhook ${savedWebhooks.length + 1}` : name, webhook_url: row.webhook_url.trim() }])}>
+                          Save
+                        </button>
+                      )}
+                      <button className="icon-button dc-remove" aria-label={`Stop sending ${label} to ${name}`} title="Unlink"
+                        onClick={() => setDraft(draft.filter((item) => item.key !== row.key))}>
+                        <X size={14} />
+                      </button>
+                    </div>
+                  );
+                })}
+                {available.length > 0 && (
+                  <div className="dc-row">
+                    <select className="dc-swap dc-add" value="" aria-label={`Link another webhook to ${label}`} disabled={busy}
+                      onChange={(event) => {
+                        const webhook = savedWebhooks.find((row) => row.id === event.target.value);
+                        if (webhook) attach(source, webhook);
+                      }}>
+                      <option value="" disabled>+ Link webhook...</option>
+                      {available.map((row) => <option key={row.id} value={row.id}>{row.name}</option>)}
+                    </select>
+                  </div>
+                )}
+              </div>
+            </div>
+          );
+        })}
+      </section>
+      <section className="panel dc-panel">
+        <div className="dc-bar">
+          <button type="button" className="dc-toggle" aria-expanded={webhooksOpen} aria-controls="dc-webhooks" onClick={() => setWebhooksOpen(!webhooksOpen)}>
+            <ChevronRight size={14} />
+            <h2>Webhooks <small>{savedWebhooks.length}</small></h2>
+          </button>
+          {!webhooksOpen && <span className="dc-chips">{savedWebhooks.map((row) => <span key={row.id} className="dc-chip">{row.name || "Unnamed"}</span>)}</span>}
+        </div>
+        <div id="dc-webhooks" hidden={!webhooksOpen}>
+          {savedWebhooks.map((webhook) => {
+            const users = usersOf(webhook.webhook_url);
+            return (
+              <div className="dc-row dc-webhook" key={webhook.id}>
+                <input className="dc-name" value={webhook.name} placeholder="Name" aria-label="Webhook name"
+                  aria-invalid={!webhook.name.trim()} onChange={(event) => updateWebhook(webhook.id, { name: event.target.value })} />
+                <input className="dc-url" type="url" autoComplete="off" spellCheck={false} value={webhook.webhook_url} aria-label={`${webhook.name} URL`}
+                  aria-invalid={!DISCORD_WEBHOOK.test(webhook.webhook_url.trim())} onChange={(event) => updateWebhook(webhook.id, { webhook_url: event.target.value })} />
+                <small className="dc-muted" title={users.map((row) => sourceName(row.source)).join(", ") || undefined}>
+                  {users.length ? `${users.length} source${users.length === 1 ? "" : "s"}` : "Unused"}
+                </small>
+                <button className="icon-button dc-remove" aria-label={`Remove ${webhook.name || "webhook"}`} title="Remove webhook" disabled={busy}
+                  onClick={() => void removeWebhook(webhook.id)}>
+                  <Trash2 size={14} />
+                </button>
               </div>
             );
           })}
-        {(autosaveError || !validDiscordSettings) && (
-          <p className="warning-text" role="alert">
-            {autosaveError || "Enter a complete Discord webhook URL to save changes."}
-          </p>
-        )}
-        {autosaveError && <button disabled={!validDiscordSettings} onClick={() => flushDiscordSettings()}>Retry saving changes</button>}
-      </Section>
+          <form className="dc-row dc-webhook" onSubmit={(event) => { event.preventDefault(); createWebhook(); }}>
+            {!creatingInLink && newWebhookFields}
+            {creatingInLink && <small className="dc-muted">Finish the new webhook above.</small>}
+            <button type="submit" disabled={busy || creatingInLink || !newValid}><Plus size={14} /> Add</button>
+          </form>
+        </div>
+      </section>
     </>
   );
 }

@@ -1,7 +1,11 @@
 name: Publish signed desktop update
 
-# Publishing is explicit. Normal 2.0 pushes only build review artifacts.
+# Pushing a bumped version (npm run bump) to main publishes it to the
+# desktop-latest channel that installed apps check for updates. Pushes that
+# keep the published version only run the tests.
 on:
+  push:
+    branches: [main]
   workflow_dispatch:
 
 permissions:
@@ -12,12 +16,39 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  version:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.check.outputs.version }}
+      publish: ${{ steps.check.outputs.publish }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: check
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          version=$(jq -r .version src-tauri/tauri.conf.json)
+          for file in package.json; do
+            other=$(jq -r .version "$file")
+            if [ "$other" != "$version" ]; then echo "::error::$file is $other but tauri.conf.json is $version. Use npm run bump."; exit 1; fi
+          done
+          published=$(gh release download desktop-latest --repo "$GITHUB_REPOSITORY" --pattern latest.json --output - 2>/dev/null | jq -r .version || true)
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          if [ "$published" = "$version" ]; then
+            echo "publish=false" >> "$GITHUB_OUTPUT"
+            echo "Version $version is already published; skipping release."
+          else
+            echo "publish=true" >> "$GITHUB_OUTPUT"
+            echo "Publishing $version (channel has ${published:-nothing})."
+          fi
+
   windows:
-    if: github.ref == 'refs/heads/2.0'
+    needs: version
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
       - name: Require updater signing key
+        if: needs.version.outputs.publish == 'true'
         env:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
         shell: pwsh
@@ -35,6 +66,7 @@ jobs:
       - run: npm run test:migration
       - run: npm run test:desktop
       - name: Build, sign, and publish desktop channel
+        if: needs.version.outputs.publish == 'true'
         uses: tauri-apps/tauri-action@v0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

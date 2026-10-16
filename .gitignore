@@ -6,6 +6,8 @@ config.yaml
 local-logs/
 /node_modules
 /dist
+/demo/dist
+/demo/screenshots
 /src-tauri/target
 /src-tauri/gen
 /desktop-dev-data

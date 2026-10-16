@@ -79,6 +79,10 @@ pub async fn check_update(app: AppHandle) -> Result<Status, String> {
 
 #[tauri::command]
 pub async fn install_update(app: AppHandle) -> Result<(), String> {
+    // The installer replaces the installed app, not this dev build.
+    if cfg!(debug_assertions) {
+        return Err("Updates install from the installed app, not from npm start".into());
+    }
     let update = {
         let state = app.state::<Updates>();
         let mut inner = state.0.lock().unwrap();

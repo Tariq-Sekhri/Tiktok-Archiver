@@ -17,8 +17,25 @@ npm ci
 # or: npm start
 ```
 
-Build a Windows installer with `npm run desktop:build` or `.\start.ps1 -Build`.
-The installer is under `src-tauri/target/release/bundle/nsis/`.
+`npm start` runs alongside the installed app, like Time Tracker's dev build. Each
+launch refreshes the `development/` data folder from the installed app's settings,
+notes, and top-level JSON state (seen videos, Discord uploads, saved session), so
+the copied config uses the real videos folder. Changes made in development are
+replaced on the next launch. The development watcher doesn't start automatically
+(Run now still downloads and uploads for real); development never changes the
+Windows startup entry, installs updates, or starts the crash monitor.
+
+Release by bumping and pushing, then update from the installed app:
+
+```powershell
+npm run bump -- patch   # or minor / major (p / mi / ma)
+git commit -am "Release vX.Y.Z"
+git push origin main
+```
+
+The push runs **Publish signed desktop update**, which tests, signs, and publishes
+the new version to `desktop-latest`. Pushes that keep the published version only
+run the tests. Don't build and install the EXE locally.
 Use `npm run tauri -- info` to inspect the toolchain.
 
 For fast browser UI development, run `npm run dev:browser` and open
@@ -26,7 +43,7 @@ For fast browser UI development, run `npm run dev:browser` and open
 and after `npm run build` finishes successfully.
 This starts/connects the installed desktop with `--browser-dev`; the browser uses
 its real archive, settings, notes, and watcher controls. UI-only edits need no Rust
-rebuild. Backend edits still require building and replacing the desktop EXE.
+rebuild. Backend edits ship through the release flow above.
 The optional development bridge binds only to loopback, uses a per-process credential
 kept out of the browser, and reuses native command validation and persistence.
 
@@ -110,7 +127,7 @@ It tries a disposable export of the saved TikTok cookies, then retries anonymous
 completed MP4s use the normal retry, hardlink, and Discord handling.
 
 Desktop data lives in `%LOCALAPPDATA%/ca.sekhrit.tiktok-archiver/`; development
-builds use its `development/` subfolder. Config, cookies, Chrome profile, archive
+builds use a refreshed copy in its `development/` subfolder. Config, cookies, Chrome profile, archive
 state, logs, preferences, and notes are separate from the legacy executable's files.
 Existing PM2 settings and downloads are not automatically migrated or shared.
 Keep each running installation's download folder separate.
@@ -133,6 +150,16 @@ pauses/resumes, or quits after the active check. Login and targeted recovery wai
 for the current check so two workers cannot use the same browser/state concurrently.
 Fatal engine exits are isolated from the GUI and recovery is bounded; errors remain
 visible in Activity. Login cancellation closes its input so Chrome can shut down normally.
+
+On Windows the desktop also launches an app-owned `--archiver-monitor` process,
+which runs the embedded diagnostics watcher and its optional ProcDump observer.
+The worker, Chrome/download tools, and WebView2 are descendants of the desktop;
+the monitor is a separate descendant that intentionally survives desktop failure
+to save exit codes, resource samples, Windows events, and available crash dumps.
+Task Manager decides how these descendants are displayed; a Windows job controls
+worker lifetime, not Task Manager grouping. An existing standalone crash monitor
+retains ownership through its mutex until it is stopped during a requested
+deployment/migration. Development diagnostics use a separate monitor mutex.
 
 The core discovery, provider downloads, resolution metadata, retries, and Discord
 logic remain in the original modules. Commented desktop-only hooks select data
@@ -175,12 +202,11 @@ unsigned review installer when no signing key is available.
 `TAURI_SIGNING_PRIVATE_KEY` GitHub secret without printing it. For password-protected
 keys, also configure `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`.
 
-The existing review-build workflow runs on `2.0` pushes or manual dispatch; a
-normal `main` push does not publish an installer. To publish a newer update,
-bump the versions in `src-tauri/tauri.conf.json`, `src-tauri/Cargo.toml`, root
-`Cargo.toml`, and `package.json` (refresh their lockfiles), then manually run
-**Publish signed desktop update** on branch `2.0`. It signs the installer and
-publishes `.sig` and `latest.json` assets using `tauri-apps/tauri-action`.
+To publish an update, run `npm run bump -- patch` (or `minor`/`major`), which
+updates every version field and lockfile, then commit and push `main`.
+**Publish signed desktop update** compares the version with the published
+`desktop-latest/latest.json`; a new version is signed and published as `.sig` and
+`latest.json` assets using `tauri-apps/tauri-action`. It can also be run manually.
 Publishing does not deploy to PM2. Users on the same version see no update.
 
 ## Original command-line archiver

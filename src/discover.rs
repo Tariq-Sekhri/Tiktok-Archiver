@@ -121,7 +121,7 @@ pub fn fetch_new_fav(
         existing_fav_ids.len()
     ));
     let scroll_start = Instant::now();
-    let new_vids = scroll_while_new_video(session, &mut existing_fav_ids, true)?;
+    let new_vids = scroll_while_new_video(session, &mut existing_fav_ids, true, None)?;
     Log::dev(format!(
         "[fav] scroll done ({}ms)",
         scroll_start.elapsed().as_millis()
@@ -168,7 +168,7 @@ pub async fn fetch_new_videos(
         .map(|vids| vids.iter().map(|vid| vid.id).collect())
         .unwrap_or_default();
     let scroll_start = Instant::now();
-    let new_vids = scroll_while_new_video(&session, &mut existing_ids, false)?;
+    let new_vids = scroll_while_new_video(&session, &mut existing_ids, false, Some(username))?;
     Log::dev(format!(
         "[@{username}] scroll done ({}ms)",
         scroll_start.elapsed().as_millis()
@@ -193,6 +193,7 @@ pub fn scroll_while_new_video(
     session: &BrowserSession,
     existing_ids: &mut HashSet<i64>,
     is_fav: bool,
+    creator: Option<&str>,
 ) -> Result<Vec<Video>> {
     // Favorites are not reliably ordered newest-first.  Once the first viewport
     // consists entirely of cached cards, continue through a few more viewport
@@ -235,7 +236,16 @@ pub fn scroll_while_new_video(
             }
             Err(error) => return Err(error).context("get_content with timeout"),
         };
-        let found_vids: Vec<Video> = videos_from_html(&html)?
+        let mut page_vids = videos_from_html(&html)?;
+        if let Some(creator) = creator {
+            let dropped = retain_creator_posts(&mut page_vids, creator);
+            if dropped > 0 {
+                Log::dev(format!(
+                    "[scroll/{label}] pass {pass}: ignored {dropped} link(s) to other creators' posts"
+                ));
+            }
+        }
+        let found_vids: Vec<Video> = page_vids
             .into_iter()
             .filter(|vid| !existing_ids.contains(&vid.id))
             .collect();
@@ -304,6 +314,15 @@ fn get_content_with_timeout(session: &BrowserSession, timeout: Duration) -> Resu
     }
 }
 
+/// Profile pages also link other creators' posts (suggestions, reposts).
+/// Keep only posts whose URL author is the creator being scanned, so they are
+/// never archived under the wrong creator. Returns how many were dropped.
+fn retain_creator_posts(videos: &mut Vec<Video>, creator: &str) -> usize {
+    let before = videos.len();
+    videos.retain(|video| video.username.eq_ignore_ascii_case(creator));
+    before - videos.len()
+}
+
 //v1
 pub fn videos_from_html(html: &str) -> Result<Vec<Video>> {
     let re = Regex::new(r#"/@([\w.]+)/video/(\d+)"#)?;
@@ -333,4 +352,20 @@ pub fn videos_from_html(html: &str) -> Result<Vec<Video>> {
     }
 
     Ok(for_ret)
+}
+
+#[cfg(test)]
+mod creator_scope_tests {
+    use super::*;
+
+    #[test]
+    fn profile_scans_keep_only_the_scanned_creators_posts() {
+        let html = r#"<a href="/@Creator/video/7000000000000000001"></a>
+            <a href="/@someone_else/video/7000000000000000002"></a>
+            <a href="/@creator/video/7000000000000000003"></a>"#;
+        let mut videos = videos_from_html(html).unwrap();
+        assert_eq!(retain_creator_posts(&mut videos, "creator"), 1);
+        let ids: Vec<i64> = videos.iter().map(|v| v.id).collect();
+        assert_eq!(ids, [7000000000000000001, 7000000000000000003]);
+    }
 }

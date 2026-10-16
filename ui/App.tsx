@@ -23,6 +23,7 @@ import {
   FileText,
   FolderOpen,
   Heart,
+  Images,
   LayoutGrid,
   LoaderCircle,
   MessageCircle,
@@ -42,7 +43,7 @@ import {
   Users,
   X,
 } from "lucide-react";
-import type { Config, Preferences, Snapshot, TrackingSchedule, Video } from "./types";
+import type { Config, Preferences, Snapshot, Story, StoryCheck, TrackingSchedule, Video } from "./types";
 import { runTiming } from "./runTiming";
 import Todo from "./Todo";
 import Updates from "./Updates";
@@ -864,7 +865,7 @@ function Library({
   addCreators: () => void;
 }) {
   const [filter, setFilter] = useState(() =>
-    pick(readUrlParams().get("filter"), ["all", "favorites", "pending", "failed", "missing"], "all"));
+    pick(readUrlParams().get("filter"), ["all", "favorites", "pending", "failed", "missing", "stories"], "all"));
   const [sortField, setSortField] = useState(() => pick(readUrlParams().get("sort"), ["date", "name"], "date"));
   const [sortDirection, setSortDirection] = useState(() => pick(readUrlParams().get("dir"), ["asc", "desc"], "desc"));
   const [selectedResolutions, setSelectedResolutions] = useState<string[] | null>(() => {
@@ -972,6 +973,8 @@ function Library({
             ["pending", "Pending"],
             ["failed", "Failed"],
             ["missing", "Missing"],
+            // Stories are a separate archive; they never enter video counts.
+            ...(data.config.archive_stories || data.stories?.length ? [["stories", "Stories"]] : []),
           ].map(([key, label]) => (
             <button
               key={key}
@@ -979,7 +982,8 @@ function Library({
               title={key === "missing" ? "Previously downloaded, but the MP4 is no longer in its archive folder" : undefined}
               onClick={() => setFilter(key)}
             >
-              {key === "favorites" && <Heart size={14} />} {label}
+              {key === "favorites" && <Heart size={14} />}
+              {key === "stories" && <Images size={14} />} {label}
               {key === "pending" && pendingCount > 0 && (
                 <sup className="filter-count" aria-label={`${pendingCount} pending videos`}>{pendingCount.toLocaleString()}</sup>
               )}
@@ -995,6 +999,7 @@ function Library({
 
         </div>
         <div className="filters">
+        {filter !== "stories" && <>
         <div className="sort-buttons" role="group" aria-label="Sort videos">
           {[["date", "Date"], ["name", "Name"]].map(([key, label]) => (
             <button
@@ -1039,6 +1044,7 @@ function Library({
               </div>
             </details>
           </div>
+          </>}
           <div className="search username-search">
             <Search size={16} />
             <input
@@ -1096,6 +1102,9 @@ function Library({
           </div>
         </div>
       </div>
+      {filter === "stories" ? (
+        <StoriesView data={data} busy={busy} search={search} action={action} />
+      ) : <>
       {filter === "pending" && <PendingStats videos={data.videos} />}
       {videos.length === 0 ? (
         <Empty
@@ -1231,6 +1240,7 @@ function Library({
           </button>
         </div>
       )}
+      </>}
       {confirmUnavailable && <UnavailableConfirmation
         video={confirmUnavailable}
         onCancel={() => setConfirmUnavailable(undefined)}
@@ -1240,6 +1250,148 @@ function Library({
         }}
       />}
     </>
+  );
+}
+const storyStatusLabel: Record<Story["status"], string> = {
+  downloaded: "Archived",
+  pending: "Waiting to download",
+  failed: "Download needs attention",
+  missing: "File missing",
+  unavailable: "Expired before archiving",
+};
+function StoryMedia({ asset, autoPlay = false }: { asset: Story["assets"][number]; autoPlay?: boolean }) {
+  if (asset.media_type !== "video") return <img src={convertFileSrc(asset.path)} alt="" loading="lazy" />;
+  return autoPlay
+    ? <video src={convertFileSrc(asset.path)} controls autoPlay />
+    : <video src={convertFileSrc(asset.path)} preload="metadata" muted tabIndex={-1} />;
+}
+// Archived Stories stay viewable after TikTok expires them; only incomplete
+// ones that TikTok still offers can be retried.
+function StoriesView({ data, busy, search, action }: Shared & { search: string; action: Action }) {
+  const [viewing, setViewing] = useState<{ story: Story; index: number }>();
+  const query = search.trim().replace(/^@/, "").toLowerCase();
+  const stories = (data.stories ?? []).filter((story) =>
+    `${story.creator} ${story.folder} ${story.id}`.toLowerCase().includes(query));
+  if (!stories.length)
+    return <Empty
+      title={data.stories?.length ? "No matching Stories" : "No Stories yet"}
+      description={data.stories?.length
+        ? "Try another search."
+        : "Turn on Stories for a creator in Tracking & Downloads. Their Stories are saved during that creator's next check."} />;
+  return (
+    <>
+      <div className="video-grid">
+        {stories.map((story) => {
+          const cover = story.assets[0];
+          const when = story.published_at ?? story.discovered_at;
+          return (
+            <article className="video-card story-card" key={story.id}>
+              <button
+                className="video-cover"
+                aria-label={`View Story ${story.id} by ${story.creator}`}
+                disabled={!cover}
+                onClick={() => cover && setViewing({ story, index: 0 })}
+              >
+                {cover ? <>
+                  <StoryMedia asset={cover} />
+                  {cover.media_type === "video" && <span className="play-overlay"><Play size={24} fill="currentColor" /></span>}
+                </> : (
+                  <div className="cover-placeholder">
+                    <Download size={28} />
+                    <span>{storyStatusLabel[story.status]}</span>
+                  </div>
+                )}
+                {story.assets.length > 1 && <span className="favorite-badge story-count"><Images size={13} /> {story.assets.length}</span>}
+                <span className="quality">
+                  {cover?.width && cover.height ? `${cover.width} × ${cover.height}` : story.media_type}
+                </span>
+              </button>
+              <div className="video-details">
+                <strong>@{story.creator}</strong>
+                <small>{story.id}</small>
+                <div className="video-meta">
+                  <span title={story.published_at ? "Posted" : "Discovered"}>{date(when)}</span>
+                  <span className="badge">{story.media_type === "unknown" ? "Story" : story.media_type}</span>
+                  <span className={`badge ${story.status === "unavailable" ? "failed" : story.status}`}>{story.status}</span>
+                </div>
+                {story.error && story.status !== "downloaded" && (
+                  <small className="story-error" title={story.error}>
+                    {story.error}
+                    {story.next_attempt_at && story.status === "failed" && ` · next try ${date(story.next_attempt_at)}`}
+                  </small>
+                )}
+                <div className="card-actions">
+                  <a
+                    href={story.url}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    aria-label={`Open TikTok for Story ${story.id}`}
+                    title="View on TikTok (Stories expire after 24 hours)"
+                    onClick={(event) => {
+                      event.preventDefault();
+                      void invoke("open_tiktok_url", { url: story.url }).catch(() => {});
+                    }}
+                  >
+                    <ExternalLink size={15} />
+                  </a>
+                  {(story.status === "failed" || story.status === "missing") && (
+                    <button
+                      disabled={busy}
+                      title="Try again during this creator's next check, if TikTok still offers the Story"
+                      onClick={() => void action("retry-story", [story.id])}
+                    >
+                      <RefreshCw size={14} /> Retry
+                    </button>
+                  )}
+                </div>
+              </div>
+            </article>
+          );
+        })}
+      </div>
+      <div className="list-summary">
+        {stories.length} Stor{stories.length === 1 ? "y" : "ies"} · kept after they expire on TikTok
+      </div>
+      {viewing && <StoryViewer {...viewing} onIndex={(index) => setViewing({ ...viewing, index })} onClose={() => setViewing(undefined)} />}
+    </>
+  );
+}
+function StoryViewer({ story, index, onIndex, onClose }: {
+  story: Story;
+  index: number;
+  onIndex: (index: number) => void;
+  onClose: () => void;
+}) {
+  const asset = story.assets[index];
+  const count = story.assets.length;
+  useEffect(() => {
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === "Escape") onClose();
+      if (event.key === "ArrowLeft" && index > 0) onIndex(index - 1);
+      if (event.key === "ArrowRight" && index < count - 1) onIndex(index + 1);
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [index, count, onIndex, onClose]);
+  if (!asset) return null;
+  return (
+    <div className="modal-backdrop" onClick={onClose}>
+      <section className="player-modal story-viewer" role="dialog" aria-modal="true"
+        aria-label={`Story by ${story.creator}`} onClick={(e) => e.stopPropagation()}>
+        <div className="modal-heading">
+          <div>
+            <h2>@{story.creator}</h2>
+            <small>{story.id}{count > 1 && ` · ${index + 1} of ${count}`}</small>
+          </div>
+          <button className="icon-button" aria-label="Close Story" onClick={onClose}><X /></button>
+        </div>
+        <div className="story-stage">
+          {count > 1 && <button className="icon-button" aria-label="Previous photo" disabled={index === 0} onClick={() => onIndex(index - 1)}><ArrowLeft /></button>}
+          <StoryMedia key={asset.path} asset={asset} autoPlay />
+          {count > 1 && <button className="icon-button" aria-label="Next photo" disabled={index === count - 1} onClick={() => onIndex(index + 1)}><ArrowRight /></button>}
+        </div>
+      </section>
+    </div>
   );
 }
 const SCHEDULE_UNITS = [
@@ -1562,6 +1714,12 @@ function Creators({
       creator_schedules,
     });
   };
+  const setStories = (name: string, on: boolean) => {
+    const story_creators = { ...data.config.story_creators };
+    if (on) story_creators[name] = true;
+    else delete story_creators[name];
+    void saveConfig({ ...data.config, story_creators });
+  };
   return (
     <>
       <div className="page-heading">
@@ -1575,6 +1733,12 @@ function Creators({
           onChange={(v) => void saveConfig({ ...data.config, download_fav: v })}
           label="Track Favorites"
           description="Check your TikTok Favorites for new videos and download them to the Favorites folder."
+        />
+        <Toggle
+          checked={!!data.config.archive_stories}
+          onChange={(v) => void saveConfig({ ...data.config, archive_stories: v })}
+          label="Archive Stories"
+          description="During each chosen creator's scheduled check, save their Stories (photos and videos) to the Stories folder. Choose creators below. Stories stay local and are never sent to Discord. Viewing Stories while signed in may show your TikTok account as a viewer."
         />
       </Section>
       {managing && (
@@ -1653,6 +1817,8 @@ function Creators({
               const nextCheck = schedule && lastCheck
                 ? new Date(lastCheck).getTime() + schedule.interval_minutes * 60000 - Date.now()
                 : 0;
+              const storiesOn = !!data.config.story_creators?.[name];
+              const storyCheck = data.story_checks?.[name];
               return (
                 <div className={`creator-row${data.config.poll_accounts ? "" : " tracking-off"}`} key={`${entry}:${index}`}>
                   <div className="avatar">{name.slice(0, 1).toUpperCase()}</div>
@@ -1667,9 +1833,21 @@ function Creators({
                         {count} Videos
                         {schedule && enabled && data.config.poll_accounts &&
                           (nextCheck > 0 ? ` · next check in ${shortSpan(nextCheck)}` : " · due next run")}
+                        {data.config.archive_stories && storiesOn && storyCheck && ` · ${storyCheckLabel(storyCheck)}`}
                       </small>
                     </button>
                   </div>
+                  {data.config.archive_stories && (
+                    <button
+                      className={`story-toggle${storiesOn ? " on" : ""}`}
+                      aria-pressed={storiesOn}
+                      aria-label={`${storiesOn ? "Stop archiving" : "Archive"} @${name}'s Stories`}
+                      title={storyCheck?.message ?? (storiesOn ? "Stories are archived during this creator's checks" : "Stories are not archived for this creator")}
+                      onClick={() => setStories(name, !storiesOn)}
+                    >
+                      <Images size={14} /> Stories {storiesOn ? "on" : "off"}
+                    </button>
+                  )}
                   <CreatorScheduleMenu
                     name={name}
                     enabled={enabled}
@@ -1714,6 +1892,18 @@ function Creators({
       </Section>
     </>
   );
+}
+function storyCheckLabel(check: StoryCheck) {
+  const label = {
+    no_stories: "no Stories",
+    complete: `${check.stories_seen} Stor${check.stories_seen === 1 ? "y" : "ies"} checked`,
+    partial: "Stories partly checked",
+    blocked: "Stories blocked",
+    failed: "Story check failed",
+  }[check.outcome];
+  const retry = check.next_check_at && new Date(check.next_check_at).getTime() > Date.now()
+    ? `, retry in ${shortSpan(new Date(check.next_check_at).getTime() - Date.now())}` : "";
+  return label + retry;
 }
 const DISCORD_WEBHOOK = /^https:\/\/(discord\.com|discordapp\.com)\/api\/webhooks\/[^\s/]+\/[^\s]+$/;
 const sourceName = (source: string) => source === "favorite" ? "My Favorites" : `@${source}`;

@@ -2180,3 +2180,60 @@ footer span {
   .creator-row > .icon-button { grid-column: 3; grid-row: 1; }
   .creator-row .schedule-menu { grid-column: 2 / -1; grid-row: 2; justify-self: start; }
 }
+/* Stories: a separate archive shown beside the video library. */
+.story-toggle {
+  flex-shrink: 0;
+  padding: 7px 9px;
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--muted);
+  background: transparent;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+}
+.story-toggle.on {
+  color: #e9bcf7;
+  border-color: #6f4d82;
+  background: #2a1b33;
+}
+.video-cover img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  pointer-events: none;
+}
+.favorite-badge.story-count {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  line-height: 1;
+  font-size: 12px;
+  font-weight: 700;
+}
+.story-error {
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  margin-top: 6px;
+  color: #f2a7a7;
+}
+.story-stage {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex: 1;
+  min-height: 0;
+}
+.story-stage img,
+.story-viewer .story-stage video {
+  flex: 1;
+  min-width: 0;
+  height: 100%;
+  margin: 0;
+  object-fit: contain;
+  background: #09080c;
+}
+@media (max-width: 480px) {
+  .creator-row .story-toggle { grid-column: 2 / -1; grid-row: 3; justify-self: start; }
+}

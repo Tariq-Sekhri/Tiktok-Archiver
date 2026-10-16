@@ -15,6 +15,8 @@ export interface Config {
   >;
   tracking_schedules?: TrackingSchedule[];
   creator_schedules?: Record<string, string>;
+  archive_stories?: boolean;
+  story_creators?: Record<string, boolean>;
 }
 export interface TrackingSchedule {
   id: string;
@@ -43,6 +45,42 @@ export interface Video {
   path: string;
   bytes: number;
   available: boolean;
+}
+export interface StoryAsset {
+  index: number;
+  media_type: "photo" | "video" | "unknown";
+  path: string;
+  bytes: number;
+  width?: number;
+  height?: number;
+  duration?: number;
+}
+export interface Story {
+  id: string;
+  creator: string;
+  folder: string;
+  url: string;
+  media_type: "photo" | "video" | "unknown";
+  status: "downloaded" | "pending" | "failed" | "missing" | "unavailable";
+  attempts: number;
+  error?: string;
+  error_kind?: string;
+  next_attempt_at?: string;
+  discovered_at: string;
+  published_at?: string;
+  completed_at?: string;
+  expected_assets: number;
+  assets: StoryAsset[];
+}
+export interface StoryCheck {
+  last_checked_at: string;
+  outcome: "no_stories" | "complete" | "partial" | "blocked" | "failed";
+  message?: string;
+  stories_seen: number;
+  archived: number;
+  failed: number;
+  consecutive_failures: number;
+  next_check_at?: string;
 }
 export interface Activity {
   time: string;
@@ -82,4 +120,6 @@ export interface Snapshot {
     streak_started_at?: string;
   };
   creator_checks?: Record<string, string>;
+  stories?: Story[];
+  story_checks?: Record<string, StoryCheck>;
 }

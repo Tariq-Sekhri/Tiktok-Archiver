@@ -222,6 +222,32 @@ async fn main_loop(usernames: Vec<String>, config: Config) -> Result<(), Vec<Str
                     username,
                     user_start.elapsed().as_millis()
                 ));
+                // Desktop Story archiving (opt-in per creator) reuses this
+                // profile visit and signed-in session after regular discovery
+                // succeeded. Creator-level Story failures are recorded in
+                // story_checks.json and never fail the profile check; only
+                // session- or browser-wide problems stop the cycle here.
+                if profile_ready && config.stories_enabled_for(username) {
+                    match crate::story::check::check_creator(&session, username, &config) {
+                        Ok(Some(report)) => Log::console(format!(
+                            "@{username} Stories — {:?}{}",
+                            report.outcome,
+                            report.message.map(|m| format!(": {m}")).unwrap_or_default()
+                        )),
+                        Ok(None) => {}
+                        Err(e) => {
+                            let detail = format!("@{username} Story check stopped: {e:#}");
+                            Log::error(detail.clone());
+                            errors.push(detail.clone());
+                            if is_browser_failure(&detail)
+                                || is_browser_restart_error(&detail)
+                                || is_tiktok_slow_down_error(&detail)
+                            {
+                                return Err(errors);
+                            }
+                        }
+                    }
+                }
                 // Desktop custom schedules measure from the last successful
                 // check; failed checks are retried next run as before.
                 if profile_ready && std::env::var_os("TTA_DESKTOP_CONTROL").is_some() {

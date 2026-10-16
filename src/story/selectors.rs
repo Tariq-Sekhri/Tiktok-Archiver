@@ -5,8 +5,6 @@
 //! These selectors come from earlier observation of the signed-in web viewer
 //! and still need live re-verification (see the Story notes in the README).
 
-pub const PLAYER: &str = "#stories-player";
-
 /// Shared helpers injected into each script.
 const PRELUDE: &str = r#"
 const player = document.querySelector('main#stories-player') || document.querySelector('#stories-player');

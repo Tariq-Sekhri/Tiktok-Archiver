@@ -121,7 +121,7 @@ pub fn fetch_new_fav(
         existing_fav_ids.len()
     ));
     let scroll_start = Instant::now();
-    let scan = scroll_while_new_video(session, &mut existing_fav_ids, true, None)?;
+    let scan = scroll_while_new_video(session, &mut existing_fav_ids, true, None, 0)?;
     if let Some(reason) = &scan.partial {
         Log::console(format!("Favorites — partial scan: {reason}"));
     }
@@ -172,9 +172,19 @@ pub async fn fetch_new_videos(
         .map(|vids| vids.iter().map(|vid| vid.id).collect())
         .unwrap_or_default();
     let scroll_start = Instant::now();
-    let scan = scroll_while_new_video(&session, &mut existing_ids, false, Some(username))?;
+    // Ordinary polls stop at the first viewport of known posts. Once a day,
+    // and right after a partial scan, look a few viewports deeper so posts a
+    // previous scan missed are reconciled. IDs dedupe the overlap.
+    let deep = reconcile_due(username, chrono::Utc::now());
+    let deep_passes = if deep { PROFILE_RECONCILE_PASSES } else { 0 };
+    let scan = scroll_while_new_video(&session, &mut existing_ids, false, Some(username), deep_passes)?;
     if let Some(reason) = &scan.partial {
         Log::console(format!("@{username} — partial scan: {reason}"));
+    }
+    if deep || scan.partial.is_some() {
+        if let Err(error) = record_reconcile(username, scan.partial.is_none().then(chrono::Utc::now)) {
+            Log::error(format!("@{username} reconciliation time not saved: {error:#}"));
+        }
     }
     let new_vids = scan.videos;
     Log::dev(format!(
@@ -197,6 +207,46 @@ pub async fn fetch_new_videos(
     Ok(())
 }
 
+const PROFILE_RECONCILE_PASSES: u32 = 3;
+const PROFILE_RECONCILE_SCROLLS: u32 = 12;
+const PROFILE_RECONCILE_HOURS: i64 = 24;
+
+fn reconcile_file() -> std::path::PathBuf {
+    crate::db::state_dir().join("profile_reconcile.json")
+}
+
+fn load_reconcile() -> HashMap<String, Option<chrono::DateTime<chrono::Utc>>> {
+    std::fs::read(reconcile_file()).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+}
+
+fn is_reconcile_due(last: Option<&Option<chrono::DateTime<chrono::Utc>>>, now: chrono::DateTime<chrono::Utc>) -> bool {
+    match last {
+        // Never reconciled: start with ordinary polls and schedule a deep pass.
+        None => false,
+        // A partial scan cleared the time: reconcile on the next visit.
+        Some(None) => true,
+        Some(Some(at)) => now - *at >= chrono::Duration::hours(PROFILE_RECONCILE_HOURS),
+    }
+}
+
+fn reconcile_due(username: &str, now: chrono::DateTime<chrono::Utc>) -> bool {
+    let records = load_reconcile();
+    if !records.contains_key(username) {
+        // Count from the first ordinary scan instead of deep-scanning every
+        // creator at once after an update.
+        let _ = record_reconcile(username, Some(now));
+        return false;
+    }
+    is_reconcile_due(records.get(username), now)
+}
+
+/// `None` marks a reconciliation as owed (after a partial scan).
+fn record_reconcile(username: &str, at: Option<chrono::DateTime<chrono::Utc>>) -> Result<()> {
+    let mut records = load_reconcile();
+    records.insert(username.to_string(), at);
+    crate::db::atomic_write_text(&reconcile_file(), &serde_json::to_string_pretty(&records)?)
+}
+
 /// Discovery result. `partial` explains why older posts may not have been
 /// reached; the videos found are still kept and queued.
 pub struct ScanResult {
@@ -209,6 +259,7 @@ pub fn scroll_while_new_video(
     existing_ids: &mut HashSet<i64>,
     is_fav: bool,
     creator: Option<&str>,
+    profile_deep_passes: u32,
 ) -> Result<ScanResult> {
     // Favorites are not reliably ordered newest-first.  Once the first viewport
     // consists entirely of cached cards, continue through a few more viewport
@@ -288,6 +339,14 @@ pub fn scroll_while_new_video(
                     "[scroll/fav] pass {pass}: only known cards; continuing {known_only_passes}/{FAVORITE_KNOWN_ONLY_PASS_LIMIT} before stopping"
                 ));
                 scroll_x_times(1, session)?;
+                continue;
+            }
+            if !is_fav && known_only_passes < profile_deep_passes {
+                known_only_passes += 1;
+                Log::dev(format!(
+                    "[scroll/profile] pass {pass}: reconciliation; continuing past known posts {known_only_passes}/{profile_deep_passes}"
+                ));
+                scroll_x_times(PROFILE_RECONCILE_SCROLLS, session)?;
                 continue;
             }
             Log::dev(format!(
@@ -388,5 +447,20 @@ mod creator_scope_tests {
         assert_eq!(retain_creator_posts(&mut videos, "creator"), 1);
         let ids: Vec<i64> = videos.iter().map(|v| v.id).collect();
         assert_eq!(ids, [7000000000000000001, 7000000000000000003]);
+    }
+}
+
+#[cfg(test)]
+mod reconcile_tests {
+    use super::*;
+    use chrono::{Duration, Utc};
+
+    #[test]
+    fn deeper_reconciliation_runs_daily_and_after_partial_scans() {
+        let now = Utc::now();
+        assert!(!is_reconcile_due(None, now));
+        assert!(is_reconcile_due(Some(&None), now));
+        assert!(!is_reconcile_due(Some(&Some(now - Duration::hours(2))), now));
+        assert!(is_reconcile_due(Some(&Some(now - Duration::hours(25))), now));
     }
 }

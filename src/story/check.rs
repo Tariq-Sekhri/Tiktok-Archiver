@@ -65,6 +65,17 @@ fn save_check(username: &str, check: CreatorStoryCheck) -> Result<()> {
     atomic_write_text(&checks_file(), &serde_json::to_string_pretty(&checks)?)
 }
 
+/// Desktop Retry: the creator's next scheduled visit checks Stories again.
+pub fn clear_backoff(username: &str) -> Result<()> {
+    let mut checks = load_checks();
+    if let Some(check) = checks.get_mut(username) {
+        check.next_check_at = None;
+        check.consecutive_failures = 0;
+        atomic_write_text(&checks_file(), &serde_json::to_string_pretty(&checks)?)?;
+    }
+    Ok(())
+}
+
 /// A failing creator waits at least its configured interval, growing
 /// exponentially to a cap; backoff never shortens the configured schedule.
 pub fn failure_backoff(configured_minutes: u32, failures: u32) -> Duration {

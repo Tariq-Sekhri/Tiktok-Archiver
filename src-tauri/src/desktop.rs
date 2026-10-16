@@ -376,6 +376,8 @@ fn validate_config(mut value: Config) -> Result<Config> {
     value.creator_schedules.retain(|creator, id| {
         accounts.contains(&creator.as_str()) && schedules.iter().any(|s| &s.id == id)
     });
+    // Story choices are explicit per tracked creator; off needs no entry.
+    value.story_creators.retain(|creator, enabled| *enabled && accounts.contains(&creator.as_str()));
     let root = Path::new(&value.download_dir);
     if !root.is_absolute() {
         bail!("Choose an absolute download folder using Browse");
@@ -799,7 +801,10 @@ fn snapshot_data(app: &AppHandle, state: &Desktop) -> GuiResult<Value> {
         "run_started_at": runtime.run_started_at,
         "last_run_seconds": runtime.run_durations.back().map(|ms| *ms as f64 / 1000.0),
         "avg_run_seconds": if runtime.run_durations.is_empty() { None } else { Some(runtime.run_durations.iter().map(|&ms| ms as f64).sum::<f64>() / runtime.run_durations.len() as f64 / 1000.0) },
-        "paused": !archiver_engine::db::tray_state::polling_enabled(), "activity": runtime.activity, "uploads": read_json(&state.root.join("state/discord_uploads.json"))?, "health": read_json(&state.root.join("state/poll_health.json"))?, "creator_checks": read_json(&state.root.join("state/creator_checks.json"))? }),
+        "paused": !archiver_engine::db::tray_state::polling_enabled(), "activity": runtime.activity, "uploads": read_json(&state.root.join("state/discord_uploads.json"))?, "health": read_json(&state.root.join("state/poll_health.json"))?, "creator_checks": read_json(&state.root.join("state/creator_checks.json"))?,
+        // Stories come from their own store and stay out of video counts.
+        "stories": crate::stories::rows(Path::new(&cfg.download_dir), &archiver_engine::story::model::load_stories()?),
+        "story_checks": read_json(&state.root.join("state/story_checks.json"))? }),
         )
     })())
 }
@@ -939,6 +944,17 @@ fn engine_action(
                 let mut confirmed = archiver_engine::db::video::confirmed_unavailable()?;
                 confirmed.extend(ids);
                 archiver_engine::db::video::save_unavailable_confirmations(&confirmed)?;
+            }
+            "retry-story" => {
+                if ids.is_empty() {
+                    bail!("Choose a Story to retry");
+                }
+                let creators = archiver_engine::story::model::update_stories(|store| {
+                    crate::stories::reset_for_retry(store, &ids)
+                })?;
+                for creator in creators {
+                    archiver_engine::story::check::clear_backoff(&creator)?;
+                }
             }
             "stop" => {
                 runtime.wanted_watch = false;

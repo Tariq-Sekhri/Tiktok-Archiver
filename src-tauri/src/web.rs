@@ -166,6 +166,16 @@ fn serve(mut request: Request, app: &AppHandle, library: &Mutex<Library>) {
                         .flatten()
                         .filter(|video| video["status"] == "downloaded")
                         .filter_map(|video| video["path"].as_str().map(str::to_owned))
+                        // Archived Story assets are listed by the snapshot only
+                        // after their names passed containment checks.
+                        .chain(
+                            value["stories"]
+                                .as_array()
+                                .into_iter()
+                                .flatten()
+                                .flat_map(|story| story["assets"].as_array().cloned().unwrap_or_default())
+                                .filter_map(|asset| asset["path"].as_str().map(str::to_owned)),
+                        )
                         .collect();
                 }
                 json_response(request, 200, value);
@@ -220,7 +230,14 @@ fn serve(mut request: Request, app: &AppHandle, library: &Mutex<Library>) {
         if file.seek(SeekFrom::Start(start)).is_err() {
             return error(request, 500, "Could not read video");
         }
-        let mut headers = response_headers("video/mp4");
+        let mime = match Path::new(&target).extension().and_then(|v| v.to_str()).map(str::to_ascii_lowercase).as_deref() {
+            Some("jpg" | "jpeg") => "image/jpeg",
+            Some("png") => "image/png",
+            Some("webp") => "image/webp",
+            Some("heic") => "image/heic",
+            _ => "video/mp4",
+        };
+        let mut headers = response_headers(mime);
         headers.push(Header::from_bytes("Accept-Ranges", "bytes").unwrap());
         if partial {
             headers.push(

@@ -3,6 +3,7 @@ mod desktop;
 mod browser_dev;
 mod web;
 mod library;
+mod stories;
 mod notes;
 mod updates;
 mod monitor;

@@ -13,8 +13,7 @@
     "test:engine": "cargo test --lib",
     "pretest:desktop": "npm run build",
     "test:desktop": "cargo test --manifest-path src-tauri/Cargo.toml",
-    "test:migration": "node --test tests/migration.test.mjs",
-    "bump": "node scripts/bump.mjs"
+    "test:migration": "node --test tests/migration.test.mjs"
   },
   "dependencies": {
     "@tauri-apps/api": "^2",

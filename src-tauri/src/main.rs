@@ -5,7 +5,6 @@ mod web;
 mod library;
 mod stories;
 mod notes;
-mod updates;
 mod monitor;
 
 fn main() {

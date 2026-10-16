@@ -45,9 +45,6 @@ pub(crate) async fn browser_invoke(app: AppHandle, request: Value) -> GuiResult<
         "open_location" => open_location(app.clone(), arg(args,"kind")?, arg(args,"id")?, arg(args,"source")?).await?,
         "open_tiktok_url" => open_tiktok_url(app.clone(), arg(args,"url")?).await?,
         "export_diagnostics" => export_diagnostics(state, arg(args,"path")?)?,
-        "check_update" => return serde_json::to_value(crate::updates::check_update(app.clone()).await?).map_err(|e| e.to_string()),
-        "update_status" => return serde_json::to_value(crate::updates::update_status(app.clone())).map_err(|e| e.to_string()),
-        "install_update" => crate::updates::install_update(app.clone()).await?,
         _ => return Err("Unknown browser command".into()),
     }
     Ok(Value::Null)
@@ -94,7 +91,6 @@ struct Runtime {
     wanted_watch: bool,
     stopping: bool,
     quitting: bool,
-    updating: bool,
     phase: String,
     next_run_at: Option<String>,
     run_started_at: Option<String>,
@@ -116,7 +112,6 @@ impl Default for Runtime {
             wanted_watch: false,
             stopping: false,
             quitting: false,
-            updating: false,
             phase: "Ready when you are".into(),
             next_run_at: None,
             run_started_at: None,
@@ -913,9 +908,6 @@ fn engine_action(
             "start" | "resume" | "check" | "restart" | "stop" | "pause"
         );
         let mut runtime = state.runtime.lock().unwrap();
-        if runtime.updating {
-            bail!("An update is installing. Please wait.");
-        }
         match action.as_str() {
             "start" | "resume" => {
                 if !has_session(&state.root) {
@@ -1545,9 +1537,6 @@ fn supervise(app: AppHandle) {
             }
             let _ = app.emit("archiver-refresh", ());
         }
-        if runtime.updating {
-            continue;
-        }
         if runtime.child.is_none() {
             if runtime.quitting {
                 drop(runtime);
@@ -1579,39 +1568,7 @@ fn supervise(app: AppHandle) {
     }
 }
 
-// Hold the worker at a safe boundary before Tauri replaces the desktop executable.
-// Persisted watcher preferences are untouched, so the next launch resumes normally.
-pub(crate) fn prepare_update(app: &AppHandle) -> GuiResult<()> {
-    let state = app.state::<Desktop>();
-    {
-        let mut runtime = state.runtime.lock().unwrap();
-        if runtime.quitting || runtime.pending.is_some() {
-            return Err("Wait for the queued operation to finish before updating".into());
-        }
-        runtime.updating = true;
-        if let Err(error) = request_stop(&state, &mut runtime) {
-            runtime.updating = false;
-            return Err(error.to_string());
-        }
-    }
-    let deadline = Instant::now() + Duration::from_secs(300);
-    loop {
-        if state.runtime.lock().unwrap().child.is_none() {
-            return Ok(());
-        }
-        if Instant::now() >= deadline {
-            cancel_update(app);
-            return Err(
-                "The current operation is still running. Try updating when it finishes.".into(),
-            );
-        }
-        thread::sleep(Duration::from_millis(250));
-    }
-}
-pub(crate) fn cancel_update(app: &AppHandle) {
-    app.state::<Desktop>().runtime.lock().unwrap().updating = false;
-}
-
+// Desktop updates are deployed locally; no updater plugin or remote install commands.
 pub fn run() {
     let builder = tauri::Builder::default();
     // Dev runs alongside the installed app (as in Time Tracker); with a shared
@@ -1628,9 +1585,7 @@ pub fn run() {
         .plugin(tauri_plugin_autostart::init(tauri_plugin_autostart::MacosLauncher::LaunchAgent, Some(vec!["--background"])))
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
-        .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_notification::init())
-        .manage(crate::updates::Updates::default())
         .setup(|app| {
             let installed = app.path().app_local_data_dir()?;
             let root = if cfg!(debug_assertions) { installed.join("development") } else { installed.clone() };
@@ -1703,7 +1658,7 @@ pub fn run() {
                 else { let _ = window.app_handle().emit("archiver-request-quit", ()); }
             }
         })
-        .invoke_handler(tauri::generate_handler![snapshot, save_config, save_preferences, engine_action, sign_out, get_config_yaml, save_config_yaml, open_location, open_tiktok_url, read_logs, export_diagnostics, get_notes, save_notes, crate::updates::update_status, crate::updates::check_update, crate::updates::install_update]);
+        .invoke_handler(tauri::generate_handler![snapshot, save_config, save_preferences, engine_action, sign_out, get_config_yaml, save_config_yaml, open_location, open_tiktok_url, read_logs, export_diagnostics, get_notes, save_notes]);
     builder
         .run(tauri::generate_context!())
         .expect("Could not launch TikTok Archiver");

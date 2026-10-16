@@ -46,7 +46,6 @@ import {
 import type { Config, Preferences, Snapshot, Story, StoryCheck, TrackingSchedule, Video } from "./types";
 import { runTiming } from "./runTiming";
 import Todo from "./Todo";
-import Updates from "./Updates";
 import { OptimisticSettings, changedFields } from "./optimisticSettings";
 import { pick, readUrlParams, writeUrlParams } from "./urlState";
 import icon from "../assets/tta-tray-icon.svg";
@@ -523,7 +522,6 @@ export default function App() {
             <div>
               TikTok Archiver
             </div>
-            <Updates flushRef={flushNotes} />
           </div>
           <nav>
             {nav.map(({ name, icon: Icon }) => (

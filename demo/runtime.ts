@@ -122,7 +122,6 @@ export async function invoke<T>(command: string, args: Record<string, unknown> =
     case "save_preferences": state.preferences = structuredClone(args.value as Preferences); state.autostart = Boolean(args.autostart); break;
     case "get_config_yaml": result = JSON.stringify(state.config, null, 2); break;
     case "read_logs": result = state.activity.map((a) => `[${a.time}] ${a.message}`).join("\n"); break;
-    case "check_update": case "update_status": result = { phase: "idle", version: null, notes: null, downloaded: 0, total: null, error: null }; break;
     case "engine_action":
       if (args.action === "pause") state.paused = true;
       if (args.action === "start" || args.action === "resume") state.paused = false;

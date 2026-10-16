@@ -21,7 +21,7 @@ async function invokeRaw<T>(command: string, args: Record<string, unknown> = {})
   if (!response.ok) throw new Error(result.error || "Browser preview request failed");
   return result as T;
 }
-const backgroundReads = new Set(["snapshot", "get_notes", "get_config_yaml", "read_logs", "update_status", "check_update"]);
+const backgroundReads = new Set(["snapshot", "get_notes", "get_config_yaml", "read_logs"]);
 export async function invoke<T>(command: string, args: Record<string, unknown> = {}): Promise<T> {
   try { return await invokeRaw<T>(command, args); }
   catch (error) {

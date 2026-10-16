@@ -1,7 +1,7 @@
 # TikTok Archiver desktop 2.0
 
 Version **2.0.0** is a Windows Tauri desktop app around the existing Rust archiver,
-with a React interface, tray controls, Windows startup, and signed update support.
+with a React interface, tray controls, Windows startup, and local executable deployment.
 Desktop development is on `main`; the original command-line archiver remains available.
 Installing the desktop replaces the installed desktop executable while preserving
 its app data. It does not deploy to or restart a legacy PM2 installation.
@@ -23,19 +23,18 @@ notes, and top-level JSON state (seen videos, Discord uploads, saved session), s
 the copied config uses the real videos folder. Changes made in development are
 replaced on the next launch. The development watcher doesn't start automatically
 (Run now still downloads and uploads for real); development never changes the
-Windows startup entry, installs updates, or starts the crash monitor.
+Windows startup entry or starts the crash monitor.
 
-Release by bumping and pushing, then update from the installed app:
+Release locally after testing:
 
 ```powershell
-npm run bump -- patch   # or minor / major (p / mi / ma)
-git commit -am "Release vX.Y.Z"
-git push origin main
+npm run desktop:build
+# Stop the installed desktop and workers, back up and replace the installed EXE,
+# then relaunch and verify it. Commit and push when requested.
 ```
 
-The push runs **Publish signed desktop update**, which tests, signs, and publishes
-the new version to `desktop-latest`. Pushes that keep the published version only
-run the tests. Don't build and install the EXE locally.
+GitHub Actions publishing and the in-app updater have been removed.
+Deployment replaces the installed EXE locally while preserving app data.
 Use `npm run tauri -- info` to inspect the toolchain.
 
 For fast browser UI development, run `npm run dev:browser` and open
@@ -166,48 +165,19 @@ logic remain in the original modules. Commented desktop-only hooks select data
 paths, wake/stop between cycles, cancel interactive login on EOF, and route fatal
 notifications to the GUI. The original command-line entry point remains available.
 
-Signed update publishing uses the manual GitHub release workflow described below;
-committing or installing a local build does not publish an update.
 Saved TikTok cookies and webhook settings currently retain the engine's local JSON/YAML
 storage format; don't share those files. Export diagnostics omits configuration,
 cookies, and browser profiles and removes configured webhook secrets from log text.
 
-### Signed desktop updates
+### Local desktop deployment
 
-The desktop follows Time Tracker's Tauri updater flow: check on startup, show an
-available version and release notes, and offer manual checking beside the sidebar
-version. Checking opens a status popover; installation shows download progress.
-Install is explicit. Todo notes are saved first; downloads are signature-verified,
-then the current worker finishes before the installer runs and restarts the app.
-Videos, cookies, notes, startup settings, and watcher preferences remain in app data.
-No PM2 executable or legacy configuration is involved.
-
-Desktop updates use the fixed `desktop-latest` GitHub release channel, independent
-of the command-line `latest` release. Before the first desktop release exists,
-The update popover may show that the update check could not complete.
-
-For a signed local build:
-
-```powershell
-$env:TAURI_SIGNING_PRIVATE_KEY = Join-Path $env:USERPROFILE '.tauri\tiktok-archiver.key'
-$env:TAURI_SIGNING_PRIVATE_KEY_PASSWORD = ''
-npm run desktop:build
-```
-
-The private key is kept outside this repository. Back it up securely; future
-updates must use the same key. Only its public key is committed.
-`npm run desktop:build` also finds this local key automatically, or produces an
-unsigned review installer when no signing key is available.
-`scripts/configure-updater-signing.ps1` explicitly uploads that key to this repo's
-`TAURI_SIGNING_PRIVATE_KEY` GitHub secret without printing it. For password-protected
-keys, also configure `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`.
-
-To publish an update, run `npm run bump -- patch` (or `minor`/`major`), which
-updates every version field and lockfile, then commit and push `main`.
-**Publish signed desktop update** compares the version with the published
-`desktop-latest/latest.json`; a new version is signed and published as `.sig` and
-`latest.json` assets using `tauri-apps/tauri-action`. It can also be run manually.
-Publishing does not deploy to PM2. Users on the same version see no update.
+Run the migration and desktop tests, then test with `npm start`.
+Use `npm run desktop:build` to create
+`src-tauri/target/release/tiktok-archiver-desktop.exe` without an installer.
+Exit the installed desktop and wait for its worker to stop, back up the installed
+EXE, copy the new EXE into its place, and relaunch. Keep the data folder and
+diagnostics intact. Verify the installed browser interface at port 1422.
+GitHub Actions and automatic update checking/installing are disabled.
 
 ## Original command-line archiver
 Minimal TikTok account watcher and downloader written in Rust (v2.0.0).
@@ -220,7 +190,7 @@ It watches configured TikTok accounts, keeps a JSON state of seen videos, and do
 - Windows (the app uses Windows process flags and shows native alerts on critical failure)
 
 ### Install from release
-Pre-built Windows executables are published on every push to `master` via GitHub Actions. Download the latest `.exe` from the [Releases](https://github.com/Tariq-Sekhri/Tiktok-Archiver/releases) page, place `config.yaml` next to it, and run it directly. State files are created in a `state/` folder beside the executable.
+Existing command-line builds are available on the Releases page; pushes no longer build or publish executables. Download the latest `.exe` from the [Releases](https://github.com/Tariq-Sekhri/Tiktok-Archiver/releases) page, place `config.yaml` next to it, and run it directly. State files are created in a `state/` folder beside the executable.
 
 ### First‑time setup
 1. **Build**

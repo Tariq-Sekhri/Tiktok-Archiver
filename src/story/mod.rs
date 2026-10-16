@@ -4,3 +4,4 @@ pub mod model;
 pub mod identity;
 pub mod media;
 pub mod transfer;
+pub mod traverse;

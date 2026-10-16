@@ -7,6 +7,7 @@ pub mod discord;
 pub mod discover;
 pub mod download;
 pub mod quality;
+pub mod story;
 
 use std::sync::OnceLock;
 pub static DEV_MODE: OnceLock<bool> = OnceLock::new();

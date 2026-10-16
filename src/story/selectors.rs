@@ -3,7 +3,7 @@
 //! inline-style arrow selectors are historical fallbacks only.
 //!
 //! These selectors come from earlier observation of the signed-in web viewer
-//! and still need live re-verification (see the Story notes in the README).
+//! and have not been re-verified against the live site in this change.
 
 /// Shared helpers injected into each script.
 const PRELUDE: &str = r#"

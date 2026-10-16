@@ -45,6 +45,13 @@ pub struct Config {
     /// Creator username -> custom schedule id. Missing entries use Normal.
     #[serde(default)]
     pub creator_schedules: HashMap<String, String>,
+    // Desktop Story archiving. Off unless enabled globally and per creator;
+    // existing configs keep their current behavior.
+    #[serde(default)]
+    pub archive_stories: bool,
+    /// Creator username -> explicit Story choice. Missing entries mean off.
+    #[serde(default)]
+    pub story_creators: HashMap<String, bool>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -78,6 +85,10 @@ impl Config {
             .get(source)
             .copied()
             .unwrap_or(true)
+    }
+
+    pub fn stories_enabled_for(&self, username: &str) -> bool {
+        self.archive_stories && self.story_creators.get(username).copied().unwrap_or(false)
     }
 
     /// Minimum minutes between checks for a creator, or None for Normal
@@ -171,6 +182,17 @@ mod interval_tests {
         assert_eq!(config.creator_interval_minutes("a"), Some(10080));
         assert_eq!(config.creator_interval_minutes("b"), None);
         assert_eq!(config.creator_interval_minutes("c"), None);
+    }
+
+    #[test]
+    fn stories_are_off_unless_enabled_globally_and_per_creator() {
+        let mut config: Config = serde_json::from_str(r#"{"accounts":["a","b"],"download_dir":"downloads"}"#).unwrap();
+        assert!(!config.archive_stories);
+        config.story_creators.insert("a".into(), true);
+        assert!(!config.stories_enabled_for("a"));
+        config.archive_stories = true;
+        assert!(config.stories_enabled_for("a"));
+        assert!(!config.stories_enabled_for("b"));
     }
 
     #[test]

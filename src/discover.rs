@@ -121,7 +121,11 @@ pub fn fetch_new_fav(
         existing_fav_ids.len()
     ));
     let scroll_start = Instant::now();
-    let new_vids = scroll_while_new_video(session, &mut existing_fav_ids, true, None)?;
+    let scan = scroll_while_new_video(session, &mut existing_fav_ids, true, None)?;
+    if let Some(reason) = &scan.partial {
+        Log::console(format!("Favorites — partial scan: {reason}"));
+    }
+    let new_vids = scan.videos;
     Log::dev(format!(
         "[fav] scroll done ({}ms)",
         scroll_start.elapsed().as_millis()
@@ -168,7 +172,11 @@ pub async fn fetch_new_videos(
         .map(|vids| vids.iter().map(|vid| vid.id).collect())
         .unwrap_or_default();
     let scroll_start = Instant::now();
-    let new_vids = scroll_while_new_video(&session, &mut existing_ids, false, Some(username))?;
+    let scan = scroll_while_new_video(&session, &mut existing_ids, false, Some(username))?;
+    if let Some(reason) = &scan.partial {
+        Log::console(format!("@{username} — partial scan: {reason}"));
+    }
+    let new_vids = scan.videos;
     Log::dev(format!(
         "[@{username}] scroll done ({}ms)",
         scroll_start.elapsed().as_millis()
@@ -189,12 +197,19 @@ pub async fn fetch_new_videos(
     Ok(())
 }
 
+/// Discovery result. `partial` explains why older posts may not have been
+/// reached; the videos found are still kept and queued.
+pub struct ScanResult {
+    pub videos: Vec<Video>,
+    pub partial: Option<String>,
+}
+
 pub fn scroll_while_new_video(
     session: &BrowserSession,
     existing_ids: &mut HashSet<i64>,
     is_fav: bool,
     creator: Option<&str>,
-) -> Result<Vec<Video>> {
+) -> Result<ScanResult> {
     // Favorites are not reliably ordered newest-first.  Once the first viewport
     // consists entirely of cached cards, continue through a few more viewport
     // loads before deciding there is nothing new.  Profiles retain their
@@ -209,12 +224,14 @@ pub fn scroll_while_new_video(
     let mut pass = 0u32;
     let mut known_only_passes = 0u32;
     let mut new_vids: Vec<Video> = vec![];
+    let mut partial = None;
     loop {
         if is_fav && pass >= FAVORITE_PASS_LIMIT {
             Log::dev(format!(
                 "[scroll/fav] reached bounded {FAVORITE_PASS_LIMIT}-pass scan limit ({} total new)",
                 new_vids.len()
             ));
+            partial = Some(format!("stopped at the {FAVORITE_PASS_LIMIT}-pass Favorites limit"));
             break;
         }
         pass += 1;
@@ -230,6 +247,10 @@ pub fn scroll_while_new_video(
             Err(error) if !new_vids.is_empty() => {
                 Log::error(format!(
                     "[scroll/{label}] pass {pass}: page HTML read failed after finding {} new video(s); preserving them for download: {error:#}",
+                    new_vids.len()
+                ));
+                partial = Some(format!(
+                    "page stopped responding after {} new video(s); older posts were not checked",
                     new_vids.len()
                 ));
                 break;
@@ -292,7 +313,7 @@ pub fn scroll_while_new_video(
             scroll_start.elapsed().as_millis()
         ));
     }
-    Ok(new_vids)
+    Ok(ScanResult { videos: new_vids, partial })
 }
 
 fn get_content_with_timeout(session: &BrowserSession, timeout: Duration) -> Result<String> {

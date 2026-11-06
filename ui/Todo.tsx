@@ -118,15 +118,14 @@ export default function Todo({
         />
         <div className="notes-caption">
           <span>
-            Saved locally as todo-notes.txt in this app’s data folder.
+            Saved locally on this device.
           </span>
           <span>{text.length.toLocaleString()} characters</span>
         </div>
       </section>
       <p className="hint">
-        The first launch copies the existing todo list once. Future edits save
-        to the app’s notes. A copy of the previous save is kept beside your
-        notes.
+        Your existing notes are preserved when upgrading. Edits save
+        automatically, and the previous saved version is kept for recovery.
       </p>
     </>
   );

@@ -1,4 +1,3 @@
-use std::fs;
 use std::path::PathBuf;
 
 use anyhow::Result;
@@ -63,7 +62,7 @@ fn health_path() -> PathBuf {
 
 fn load() -> PollHealth {
     let path = health_path();
-    if let Ok(contents) = fs::read(&path) {
+    if let Ok(contents) = crate::db::read_bytes(&path) {
         if let Ok(state) = serde_json::from_slice(&contents) {
             return state;
         }
@@ -81,6 +80,20 @@ fn save(state: &PollHealth) -> Result<()> {
 pub fn record_poll_success() {
     persist(&PollHealth::default());
     critical_recovery::record_poll_success();
+}
+
+// The desktop stops the old worker before this explicit user reset, so a late
+// failed check cannot overwrite it. Keep the error in the support log.
+pub fn acknowledge_failure() -> Result<()> {
+    let previous = load();
+    save(&PollHealth::default())?;
+    critical_recovery::record_poll_success();
+    Log::info(format!(
+        "User acknowledged {} failed checks and resumed recovery. Previous error: {}",
+        previous.consecutive_failures,
+        previous.last_error.as_deref().unwrap_or("none")
+    ));
+    Ok(())
 }
 
 pub fn record_download_success() {
@@ -167,6 +180,16 @@ pub fn handle_poll_cycle_errors(errors: &[String]) {
     }
 
     if let Some(message) = record_poll_failure(&combined) {
+        // Desktop recovery is acknowledged on the home screen. A worker-owned
+        // blocking popup can strand polling behind an inaccessible window.
+        if std::env::var_os("TTA_DESKTOP_CONTROL").is_some() {
+            Log::error(format!("Critical check failure: {message}"));
+            let mut state = load();
+            state.alerted = true;
+            state.message = Some("Repeated checks failed. Automatic retries continue. Choose OK, resume to reset the failure count and start a fresh check.".into());
+            persist(&state);
+            return;
+        }
         let acknowledged = Log::pause_for_user_attention(message);
         // Acknowledgement is not recovery. Keep the streak and warning until
         // a genuinely successful poll, without repeating the same modal.

@@ -44,15 +44,65 @@ fn version_is_supported(version: &str) -> bool {
         && date >= MIN_VERSION
 }
 
-fn installed_version(path: &Path) -> Option<String> {
+// Desktop: the installed copy is verified once per file size/modified time.
+// Spawning `--version` before every download cost a cold start each time, and
+// its 10s limit often expired (single-file exe unpacking plus antivirus scans),
+// which was treated as "outdated": the working exe was re-downloaded and its
+// replacement failed with os error 32 while another yt-dlp still had it open.
+static VERIFIED: Mutex<Option<(u64, std::time::SystemTime)>> = Mutex::new(None);
+const VERSION_TIMEOUT: Duration = Duration::from_secs(60);
+
+#[derive(Debug)]
+struct TimedOut(u64);
+impl std::fmt::Display for TimedOut {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        write!(f, "yt-dlp exceeded {} seconds", self.0)
+    }
+}
+impl std::error::Error for TimedOut {}
+
+enum Probe {
+    Supported,
+    /// Missing, not runnable, or older than MIN_VERSION: install a new copy.
+    Replace,
+    /// Did not answer in time or could not be started right now (for example
+    /// held by another process). Keep the existing copy and fail this attempt.
+    Unavailable(anyhow::Error),
+}
+
+fn fingerprint(path: &Path) -> Option<(u64, std::time::SystemTime)> {
+    let metadata = fs::metadata(path).ok()?;
+    Some((metadata.len(), metadata.modified().ok()?))
+}
+
+fn probe(path: &Path) -> Probe {
+    if !path.is_file() {
+        return Probe::Replace;
+    }
     let mut command = hidden_command(path);
     command.arg("--version");
-    let result = run_command(
-        command,
-        &path.with_extension("version-error"),
-        Duration::from_secs(10),
-    );
-    result.ok().filter(|v| version_is_supported(v))
+    let error_path = path.with_extension(format!("{}.version-error", std::process::id()));
+    match run_command(command, &error_path, VERSION_TIMEOUT) {
+        Ok(version) if version_is_supported(&version) => Probe::Supported,
+        Ok(_) => Probe::Replace,
+        Err(error) if error.downcast_ref::<TimedOut>().is_some() => Probe::Unavailable(error),
+        // 193/216: not a valid Windows executable, so a fresh copy is needed.
+        Err(error) => match error.downcast_ref::<std::io::Error>().and_then(|e| e.raw_os_error()) {
+            Some(193 | 216) | None => Probe::Replace,
+            Some(_) => Probe::Unavailable(error),
+        },
+    }
+}
+
+/// Removes leftovers from interrupted installs (best effort; in-use files stay).
+fn remove_stale_installs(dir: &Path) {
+    let Ok(entries) = fs::read_dir(dir) else { return };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.starts_with("yt-dlp.") && (name.ends_with(".download.exe") || name.ends_with(".old.exe")) {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
 }
 
 fn executable() -> Result<PathBuf> {
@@ -64,8 +114,19 @@ fn executable() -> Result<PathBuf> {
     } else {
         "yt-dlp"
     });
-    if installed_version(&path).is_some() {
+    let stamp = fingerprint(&path);
+    if stamp.is_some() && *VERIFIED.lock().map_err(|_| anyhow!("yt-dlp cache lock failed"))? == stamp {
         return Ok(path);
+    }
+    match probe(&path) {
+        Probe::Supported => {
+            *VERIFIED.lock().map_err(|_| anyhow!("yt-dlp cache lock failed"))? = stamp;
+            return Ok(path);
+        }
+        Probe::Unavailable(error) => {
+            return Err(error.context("yt-dlp did not answer its version check; keeping the installed copy"));
+        }
+        Probe::Replace => {}
     }
     if !cfg!(windows) {
         bail!(
@@ -102,17 +163,59 @@ fn executable() -> Result<PathBuf> {
         actual.eq_ignore_ascii_case(expected),
         "yt-dlp release checksum mismatch"
     );
-    let candidate = path.with_extension("download.exe");
+    let dir = path.parent().unwrap_or_else(|| Path::new("."));
+    remove_stale_installs(dir);
+    // Unique names: the watcher and a manual quality-check worker are separate
+    // processes and may install at the same time.
+    let candidate = path.with_extension(format!("{:016x}.download.exe", rand::random::<u64>()));
     fs::write(&candidate, &bytes)?;
-    if installed_version(&candidate).is_none() {
+    match probe(&candidate) {
+        Probe::Supported => {}
+        Probe::Unavailable(error) => {
+            let _ = fs::remove_file(&candidate);
+            return Err(error.context("downloaded yt-dlp did not answer its version check"));
+        }
+        Probe::Replace => {
+            let _ = fs::remove_file(&candidate);
+            bail!("Downloaded yt-dlp is not runnable or is older than {MIN_VERSION}");
+        }
+    }
+    // Windows cannot delete a running exe but can rename it, so move the old
+    // copy aside instead of failing with os error 32 while it is in use.
+    let old = path.with_extension(format!("{:016x}.old.exe", rand::random::<u64>()));
+    let moved_old = path.exists();
+    if moved_old {
+        fs::rename(&path, &old).context("move previous yt-dlp aside")?;
+    }
+    if let Err(error) = fs::rename(&candidate, &path) {
+        if moved_old {
+            let _ = fs::rename(&old, &path);
+        }
         let _ = fs::remove_file(&candidate);
-        bail!("Downloaded yt-dlp is not runnable or is older than {MIN_VERSION}");
+        return Err(error).context("install downloaded yt-dlp");
     }
-    if path.exists() {
-        fs::remove_file(&path)?;
+    if moved_old {
+        let _ = fs::remove_file(&old);
     }
-    fs::rename(candidate, &path)?;
+    *VERIFIED.lock().map_err(|_| anyhow!("yt-dlp cache lock failed"))? = fingerprint(&path);
     Ok(path)
+}
+
+/// The single-file yt-dlp exe runs a child copy of itself; killing only the
+/// launcher left that child holding yt-dlp.exe and the output files open.
+fn kill_tree(child: &mut std::process::Child) {
+    #[cfg(windows)]
+    {
+        let mut taskkill = Command::new("taskkill");
+        taskkill
+            .args(["/PID", &child.id().to_string(), "/T", "/F"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(0x08000000);
+        let _ = taskkill.status();
+    }
+    let _ = child.kill();
+    let _ = child.wait();
 }
 
 // Redirect output to files to avoid filling a child's pipe while enforcing a
@@ -133,13 +236,11 @@ fn run_command(mut command: Command, error_path: &Path, timeout: Duration) -> Re
                     std::thread::sleep(Duration::from_millis(100))
                 }
                 Ok(None) => {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    bail!("yt-dlp exceeded {} seconds", timeout.as_secs());
+                    kill_tree(&mut child);
+                    return Err(TimedOut(timeout.as_secs()).into());
                 }
                 Err(error) => {
-                    let _ = child.kill();
-                    let _ = child.wait();
+                    kill_tree(&mut child);
                     return Err(error.into());
                 }
             }
@@ -325,10 +426,10 @@ mod tests {
         let url = std::env::var("TTA_TEST_TIKTOK_URL").expect("set TTA_TEST_TIKTOK_URL");
         let target = PathBuf::from(root).join("provider-test.mp4");
         let cookies = state_dir().join("saved_cookies.json");
-        let before = fs::read(&cookies).ok();
+        let before = crate::db::read_bytes(&cookies).ok();
         let bytes = download(&url, 1, &target).unwrap();
         assert!(bytes > 1024);
         assert!(mp4_dimensions(&target).unwrap().is_some());
-        assert_eq!(fs::read(cookies).ok(), before);
+        assert_eq!(crate::db::read_bytes(cookies).ok(), before);
     }
 }

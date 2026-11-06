@@ -19,7 +19,7 @@ npm ci
 
 `npm start` runs alongside the installed app, like Time Tracker's dev build. Each
 launch refreshes the `development/` data folder from the installed app's settings,
-notes, and top-level JSON state (seen videos, Discord uploads, saved session), so
+notes, and state through a consistent SQLite backup (or a legacy import), so
 the copied config uses the real videos folder. Changes made in development are
 replaced on the next launch. The development watcher doesn't start automatically
 (Run now still downloads and uploads for real); development never changes the
@@ -29,7 +29,7 @@ Release locally after testing:
 
 ```powershell
 npm run desktop:build
-# Stop the installed desktop and workers, back up and replace the installed EXE,
+# Stop the installed desktop and workers, delete the old installed EXE and replace it without an EXE backup,
 # then relaunch and verify it. Commit and push when requested.
 ```
 
@@ -165,17 +165,38 @@ logic remain in the original modules. Commented desktop-only hooks select data
 paths, wake/stop between cycles, cancel interactive login on EOF, and route fatal
 notifications to the GUI. The original command-line entry point remains available.
 
-Saved TikTok cookies and webhook settings currently retain the engine's local JSON/YAML
-storage format; don't share those files. Export diagnostics omits configuration,
+Desktop settings, preferences, cookies, notes, library metadata, schedules, and queues
+live in `archiver.sqlite3` under the app data folder. Videos and browser profiles
+remain files. SQLite is not encryption: don't share the database or legacy files. Export diagnostics omits configuration,
 cookies, and browser profiles and removes configured webhook secrets from log text.
+
+### SQLite migration and rollback
+
+The first desktop launch imports the known JSON/YAML/text stores into SQLite in
+one transaction. Invalid input aborts the import; no partial archive is activated.
+Original files are retained byte-for-byte and are never written by the new desktop
+or worker. Once imported, SQLite is authoritative; changes to legacy files are not
+re-imported. Video and Story records occupy individual rows, and video saves merge
+only the fields edited by that desktop/worker snapshot. No-op video saves do not
+write. The GUI reads video records without retaining a second full working map.
+
+Logs, crash evidence, browser profiles, downloaded media, and process-control files
+stay outside the database. Keep the database and any `-wal`/`-shm` companions together
+while running; use SQLite's backup API for live backups (as development does).
+To roll back, stop the desktop, worker, and monitor completely, preserve the current
+database, and restore the previous EXE. That EXE reads the untouched legacy snapshot;
+changes made since migration remain in SQLite and need reconciliation before rollback.
+Do not delete the legacy files until the migration has been accepted.
 
 ### Local desktop deployment
 
 Run the migration and desktop tests, then test with `npm start`.
 Use `npm run desktop:build` to create
 `src-tauri/target/release/tiktok-archiver-desktop.exe` without an installer.
-Exit the installed desktop and wait for its worker to stop, back up the installed
-EXE, copy the new EXE into its place, and relaunch. Keep the data folder and
+Stop all installed desktop, worker, and monitor processes and confirm they have exited.
+Delete the old installed EXE and any `tiktok-archiver-desktop.exe.backup-*` files,
+copy the new EXE into place, verify its hash matches the build, and relaunch.
+Do not create or retain executable backups. Keep the data folder and
 diagnostics intact. Verify the installed browser interface at port 1422.
 GitHub Actions and automatic update checking/installing are disabled.
 
@@ -313,7 +334,7 @@ While the desktop watcher is running, videos with a shorter edge below 1080 pixe
 
 Chrome chooses an available debugging port automatically. Before launching a session, the archiver removes leftover Chrome processes using that exact archiver profile; discovery and provider profiles are recovered separately. A failed launch gets one cleanup/retry. Browser failures end the current cycle before other scans or quality upgrades, and cleanup verifies that the owned processes actually exited.
 
-Browser startup/connection failures and TikTok blocking errors show a critical Windows popup after two consecutive failed cycles; other poll errors escalate after five. Cleanup and popup acknowledgement do not reset the failure count. The desktop shows a persistent **Downloads blocked**, **Recovering browser**, **Check failed**, or **Action required** banner, including error details, through cooldowns and restarts. A successful poll clears the warning; a durably completed download also clears browser-specific failures. Each unresolved failure streak shows one acknowledgement popup.
+The desktop shows a persistent health banner with error details through cooldowns and restarts. Ten consecutive failed checks escalate to a critical warning; automatic retries continue without a blocking worker popup. Choose **OK, resume** in the banner to reset the consecutive count to zero and restart checking immediately. The previous failure remains in the support log, and new failures start a new streak. A successful full check also clears the warning. A deeper scan that times out after reading a valid viewport retains that result and schedules reconciliation again.
 
 ### Running in the background and diagnosing exits
 

@@ -330,10 +330,10 @@ pub fn load_stories() -> Result<StoryStore> {
 
 fn read_unlocked() -> Result<StoryStore> {
     let path = stories_file();
-    if !path.exists() {
+    if !crate::db::data_exists(&path)? {
         return Ok(StoryStore::default());
     }
-    let bytes = fs::read(&path)?;
+    let bytes = crate::db::read_bytes(&path)?;
     if bytes.iter().all(u8::is_ascii_whitespace) {
         return Ok(StoryStore::default());
     }

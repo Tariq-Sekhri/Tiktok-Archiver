@@ -20,3 +20,6 @@ local-logs/
 !/src-tauri/icons/128x128.png
 !/src-tauri/icons/128x128@2x.png
 !/src-tauri/icons/icon.ico
+/AGENTS.md
+/CLAUDE.md
+/private/

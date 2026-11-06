@@ -29,6 +29,25 @@ const USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/
 struct Check {
     checked_at: i64,
     result: String,
+    // Desktop: consecutive "no higher resolution" results. About 1% of checks
+    // upgrade, so rechecking ~7k unchanged videos hourly kept every pass full.
+    // Older schedules default to 0 and keep their next hourly check.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    unchanged: u32,
+}
+
+fn is_zero(value: &u32) -> bool {
+    *value == 0
+}
+
+/// Unchanged videos back off 1h -> 1d -> 7d -> 30d; errors and upgrades stay hourly.
+fn recheck_interval(unchanged: u32) -> i64 {
+    match unchanged {
+        0 => CHECK_INTERVAL,
+        1 => 24 * 60 * 60,
+        2 => 7 * 24 * 60 * 60,
+        _ => 30 * 24 * 60 * 60,
+    }
 }
 
 fn below_target(resolution: VideoResolution) -> bool {
@@ -44,7 +63,7 @@ fn better(candidate: VideoResolution, current: VideoResolution) -> bool {
 
 fn due_at(video: &Video, check: Option<&Check>) -> i64 {
     check
-        .map(|check| check.checked_at + CHECK_INTERVAL)
+        .map(|check| check.checked_at + recheck_interval(check.unchanged))
         .unwrap_or_else(|| {
             video
                 .download_date
@@ -61,6 +80,32 @@ pub fn check_due(seen: &mut HashMap<String, Vec<Video>>) -> Result<()> {
     check(seen, None)
 }
 
+/// Desktop: quality passes used to run inline at the end of every poll cycle,
+/// spending their full 180s budget before the next creator check could start.
+/// This worker thread keeps the same bounded pass and roughly the same cadence
+/// (one pass per ~10 minutes) beside discovery, like the download queue.
+pub fn continuous_checks() {
+    const PASS_SPACING: Duration = Duration::from_secs(10 * 60);
+    loop {
+        let started = Instant::now();
+        if stopped() {
+            return;
+        }
+        if crate::db::tray_state::polling_enabled() {
+            let result = crate::db::video::load_all().and_then(|mut seen| check_due(&mut seen));
+            if let Err(error) = result {
+                Log::error(format!("quality checks: {error:#}"));
+            }
+        }
+        while started.elapsed() < PASS_SPACING {
+            if stopped() {
+                return;
+            }
+            std::thread::sleep(Duration::from_secs(1));
+        }
+    }
+}
+
 /// Maintenance operation: only resolution upgrades, never a download retry or upload.
 pub fn check_selected(ids: &[i64]) -> Result<()> {
     check(&mut crate::db::video::load_all()?, Some(ids))
@@ -68,8 +113,8 @@ pub fn check_selected(ids: &[i64]) -> Result<()> {
 
 fn check(seen: &mut HashMap<String, Vec<Video>>, selected: Option<&[i64]>) -> Result<()> {
     let checkpoint = state_dir().join("quality_checks.json");
-    let mut checks: BTreeMap<String, Check> = if checkpoint.exists() {
-        serde_json::from_slice(&fs::read(&checkpoint)?).context("read quality check schedule")?
+    let mut checks: BTreeMap<String, Check> = if crate::db::data_exists(&checkpoint)? {
+        serde_json::from_slice(&crate::db::read_bytes(&checkpoint)?).context("read quality check schedule")?
     } else {
         BTreeMap::new()
     };
@@ -103,11 +148,7 @@ fn check(seen: &mut HashMap<String, Vec<Video>>, selected: Option<&[i64]>) -> Re
             (
                 v.id,
                 cfg.download_dir.clone(),
-                if v.is_fav {
-                    "favs".to_owned()
-                } else {
-                    v.username.clone()
-                },
+                cfg.video_folder(&v.username, v.is_fav).to_owned(),
             )
         })
         .take(128)
@@ -125,6 +166,7 @@ fn check(seen: &mut HashMap<String, Vec<Video>>, selected: Option<&[i64]>) -> Re
                     Check {
                         checked_at: now,
                         result: "local dimensions unavailable".into(),
+                        unchanged: 0,
                     },
                 );
             }
@@ -180,22 +222,29 @@ fn check(seen: &mut HashMap<String, Vec<Video>>, selected: Option<&[i64]>) -> Re
         }
         let id = video.id.to_string();
         // Persist before network work, so a restart does not hammer a provider.
+        let unchanged = checks.get(&id).map_or(0, |check| check.unchanged);
         checks.insert(
             id.clone(),
             Check {
                 checked_at: Local::now().timestamp(),
                 result: "checking".into(),
+                unchanged,
             },
         );
         atomic_write_text(&checkpoint, &serde_json::to_string(&checks)?)?;
         checked += 1;
         let result = check_video(&client, video, &cfg.download_providers, seen);
+        let check = checks.get_mut(&id).unwrap();
         let outcome = match result {
             Ok(true) => {
                 upgraded += 1;
+                check.unchanged = 0;
                 "upgraded".to_owned()
             }
-            Ok(false) => "no higher resolution".to_owned(),
+            Ok(false) => {
+                check.unchanged = check.unchanged.saturating_add(1);
+                "no higher resolution".to_owned()
+            }
             Err(error) => {
                 failed += 1;
                 let detail = format!("{error:#}").chars().take(240).collect::<String>();
@@ -203,7 +252,7 @@ fn check(seen: &mut HashMap<String, Vec<Video>>, selected: Option<&[i64]>) -> Re
                 detail
             }
         };
-        checks.get_mut(&id).unwrap().result = outcome;
+        check.result = outcome;
         atomic_write_text(&checkpoint, &serde_json::to_string(&checks)?)?;
     }
     if checked > 0 {
@@ -496,9 +545,9 @@ mod tests {
         let creator = std::env::var("TTA_QUALITY_TEST_CREATOR")
             .expect("provide a sandbox creator");
         let queue = root.join("state/discord_uploads.json");
-        let before = fs::read(&queue).unwrap();
+        let before = crate::db::read_bytes(&queue).unwrap();
         check_selected(&[id]).unwrap();
-        assert_eq!(fs::read(queue).unwrap(), before);
+        assert_eq!(crate::db::read_bytes(queue).unwrap(), before);
         for folder in ["favs", creator.as_str()] {
             assert_eq!(
                 resolution(
@@ -521,7 +570,7 @@ mod tests {
                 height: 1920
             })));
         let schedule: BTreeMap<String, Check> =
-            serde_json::from_slice(&fs::read(root.join("state/quality_checks.json")).unwrap())
+            serde_json::from_slice(&crate::db::read_bytes(root.join("state/quality_checks.json")).unwrap())
                 .unwrap();
         assert_eq!(schedule[&id.to_string()].result, "upgraded");
         let log = fs::read_to_string(root.join("state/archiver.log")).unwrap();
@@ -564,10 +613,26 @@ mod tests {
         let persisted = serde_json::to_string(&Check {
             checked_at: 10_000,
             result: "no higher resolution".into(),
+            unchanged: 0,
         })
         .unwrap();
         let restored = serde_json::from_str(&persisted).unwrap();
         assert_eq!(due_at(&video, Some(&restored)), 13_600);
+    }
+    #[test]
+    fn unchanged_videos_back_off_and_old_schedules_stay_hourly() {
+        let video = Video::new("url".into(), 123, "creator".into());
+        let old: Check =
+            serde_json::from_str(r#"{"checked_at":0,"result":"no higher resolution"}"#).unwrap();
+        assert_eq!(due_at(&video, Some(&old)), CHECK_INTERVAL);
+        let mut previous = 0;
+        for unchanged in 0..5 {
+            let check = Check { checked_at: 0, result: String::new(), unchanged };
+            let due = due_at(&video, Some(&check));
+            assert!(due >= previous);
+            previous = due;
+        }
+        assert_eq!(previous, 30 * 24 * 60 * 60);
     }
     #[test]
     fn metadata_upgrade_preserves_download_and_retry_fields_for_all_copies() {

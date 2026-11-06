@@ -125,10 +125,9 @@ impl Video {
     }
 
     pub fn file_path(&self) -> Result<PathBuf> {
-        let folder = if self.is_fav { "favs" } else { &self.username };
-
-        Ok(PathBuf::from(load_config()?.download_dir)
-            .join(folder)
+        let config = load_config()?;
+        Ok(PathBuf::from(&config.download_dir)
+            .join(config.video_folder(&self.username, self.is_fav))
             .join(format!("{}.{}", self.id, VIDEO_EXT)))
     }
     pub fn download_failed(&mut self, e: &Error) -> u8 {
@@ -225,6 +224,7 @@ pub fn videos_file() -> Result<PathBuf> {
 // The OS lock is released even when Pause terminates a worker mid-operation.
 type VideoMap = HashMap<String, Vec<Video>>;
 thread_local! {
+    static SQLITE_BASELINE: std::cell::RefCell<Option<crate::db::storage::VideoBaseline>> = const { std::cell::RefCell::new(None) };
     static SAVE_BASELINE: std::cell::RefCell<Option<VideoMap>> = const { std::cell::RefCell::new(None) };
 }
 fn desktop_store() -> bool { std::env::var_os("TTA_DATA_DIR").is_some() }
@@ -236,14 +236,21 @@ fn store_lock() -> Result<fs::File> {
     Ok(lock)
 }
 
+/// Desktop library reads do not retain a save baseline or duplicate the map.
+pub fn read_snapshot() -> Result<HashMap<String, Vec<Video>>> {
+    let path = videos_file()?;
+    if crate::db::storage::managed(&path) { return crate::db::storage::load_videos(&path); }
+    serde_json::from_slice(&crate::db::read_bytes(path)?).context("Error loading videos")
+}
+
 pub fn load_all() -> Result<HashMap<String, Vec<Video>>> {
     let guard = if desktop_store() { Some(store_lock()?) } else { None };
-    let path = videos_file()?;
-    // Read the whole file first: from_reader on an unbuffered File does one
-    // syscall per byte, which took ~11s for the 4.5 MB archive (27ms this way).
-    let mut videos: HashMap<String, Vec<Video>> =
-        serde_json::from_slice(&fs::read(path)?).context("Error loading videos")?;
-    if desktop_store() { SAVE_BASELINE.with(|baseline| *baseline.borrow_mut() = Some(videos.clone())); }
+    // Desktop reads stream SQLite records directly into the working map.
+    let mut videos = read_snapshot()?;
+    if crate::db::storage::managed(&videos_file()?) {
+        let baseline = crate::db::storage::video_baseline(&videos)?;
+        SQLITE_BASELINE.with(|slot| *slot.borrow_mut() = Some(baseline));
+    } else if desktop_store() { SAVE_BASELINE.with(|baseline| *baseline.borrow_mut() = Some(videos.clone())); }
     drop(guard);
     // Retire exhausted records from older desktop versions before the legacy
     // migration can re-enable them. Keep downloaded files and metadata intact.
@@ -285,8 +292,8 @@ pub fn load_all() -> Result<HashMap<String, Vec<Video>>> {
 // the user's decision. An explicit Retry removes the ID from this file.
 pub fn confirmed_unavailable() -> Result<HashSet<String>> {
     let path = state_dir().join("confirmed_unavailable.json");
-    if !path.exists() { return Ok(HashSet::new()); }
-    serde_json::from_slice(&fs::read(path)?).context("load unavailable confirmations")
+    if !crate::db::data_exists(&path)? { return Ok(HashSet::new()); }
+    serde_json::from_slice(&crate::db::read_bytes(path)?).context("load unavailable confirmations")
 }
 
 pub fn save_unavailable_confirmations(ids: &HashSet<String>) -> Result<()> {
@@ -309,11 +316,21 @@ fn reenable_legacy_browser_retries(videos: &mut HashMap<String, Vec<Video>>) -> 
 }
 
 pub fn save_all(map: &HashMap<String, Vec<Video>>) -> Result<()> {
+    // SQLite commits only edited rows, preserving concurrent desktop/worker
+    // field changes without rereading or rewriting the entire archive.
+    let path = videos_file()?;
+    if crate::db::storage::managed(&path) {
+        return SQLITE_BASELINE.with(|slot| {
+            let next = crate::db::storage::save_videos(&path, map, slot.borrow().as_ref())?;
+            *slot.borrow_mut() = Some(next);
+            Ok(())
+        });
+    }
     let guard = if desktop_store() { Some(store_lock()?) } else { None };
     let path = videos_file()?;
     let mut merged;
     let output = if desktop_store() {
-        merged = serde_json::from_slice::<VideoMap>(&fs::read(&path)?)?;
+        merged = serde_json::from_slice::<VideoMap>(&crate::db::read_bytes(&path)?)?;
         SAVE_BASELINE.with(|baseline| {
             let baseline = baseline.borrow();
             for (source, videos) in map {

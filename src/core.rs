@@ -24,7 +24,12 @@ use std::{
 use tokio::time::sleep;
 
 async fn log_exit_country() {
-    match reqwest::get("https://ipapi.co/json/").await {
+    // A bounded request: an unresponsive lookup service must not stall polling.
+    let client = match reqwest::Client::builder().timeout(Duration::from_secs(10)).build() {
+        Ok(client) => client,
+        Err(e) => return Log::dev(format!("exit IP check failed: {e:#}")),
+    };
+    match client.get("https://ipapi.co/json/").send().await {
         Ok(resp) if resp.status().is_success() => {
             if let Ok(body) = resp.json::<serde_json::Value>().await {
                 let ip = body.get("ip").and_then(|v| v.as_str()).unwrap_or("?");
@@ -333,20 +338,8 @@ async fn main_loop(usernames: Vec<String>, config: Config) -> Result<(), Vec<Str
         );
     }
 
-    // Desktop quality checks use a fresh snapshot on their blocking thread.
-    // Field-level saves preserve concurrent discovery/download updates.
-    if std::env::var_os("TTA_DESKTOP_CONTROL").is_some() {
-        if let Err(error) =
-            tokio::task::spawn_blocking(move || {
-                let mut current = load_all()?;
-                crate::quality::check_due(&mut current)
-            })
-                .await
-                .unwrap_or_else(|error| Err(error.into()))
-        {
-            Log::error(format!("quality checks: {error:#}"));
-        }
-    }
+    // Desktop quality checks now run on their own worker thread
+    // (quality::continuous_checks) so they no longer delay the next poll.
     Log::console("Done".to_string());
     Log::info(format!(
         "poll work finished: accounts={user_count} elapsed_ms={} errors={}",

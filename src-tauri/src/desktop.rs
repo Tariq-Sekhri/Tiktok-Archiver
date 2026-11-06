@@ -1,7 +1,7 @@
 //! Tauri shell and GUI commands. Original engine work stays in a child process.
 use anyhow::{anyhow, bail, Context, Result};
 use archiver_engine::db::{
-    atomic_write_text,
+    atomic_write_text, data_exists, read_bytes, read_text, storage,
     config::Config,
     video::{mp4_dimensions, DownloadStatus, Video, VideoResolution},
 };
@@ -15,7 +15,7 @@ use std::{
     process::{Child, Command, Stdio},
     sync::Mutex,
     thread,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 use tauri::{
     menu::{Menu, MenuItem},
@@ -132,6 +132,10 @@ pub struct Desktop {
     runtime: Mutex<Runtime>,
     write_lock: Mutex<()>,
     library: Mutex<Option<LibraryCache>>,
+    // MP4 durations keyed by path and (size, mtime), kept across library
+    // rebuilds. Re-parsing ~17k cold files took over a minute after every
+    // seen_videos.json change, so snapshots (and the web UI) never loaded.
+    durations: Mutex<HashMap<PathBuf, (u64, Option<SystemTime>, Option<f64>)>>,
     resolution_scan: Mutex<ResolutionScan>,
 }
 struct ResolutionScan {
@@ -146,13 +150,13 @@ struct LibraryCache {
 }
 
 fn read_json(path: &Path) -> Result<Value> {
-    if !path.exists() {
+    if !data_exists(path)? {
         return Ok(json!({}));
     }
     // Never from_reader on a bare File: it issues one syscall per byte. That
     // made each snapshot of seen_videos.json take ~11s under the library lock,
     // so 3-second UI refreshes piled up and the window stopped updating.
-    Ok(serde_json::from_slice(&fs::read(path)?)?)
+    Ok(serde_json::from_slice(&read_bytes(path)?)?)
 }
 // Desktop snapshots also run with the watcher stopped, so repair old local
 // records here in small batches instead of waiting for the next archive poll.
@@ -190,7 +194,7 @@ fn scan_unknown_resolutions(state: &Desktop, cfg: &Config) -> Result<()> {
         for offset in 0..BATCH_SIZE.min(targets.len()) {
             let (id, username, is_fav) = &targets[(start + offset) % targets.len()];
             let path = Path::new(&cfg.download_dir)
-                .join(if *is_fav { "favs" } else { username })
+                .join(cfg.video_folder(username, *is_fav))
                 .join(format!("{id}.mp4"));
             let Ok(Some((width, height))) = mp4_dimensions(&path) else { continue };
             for video in videos.values_mut().flatten().filter(|video| video.id == *id && video.resolution.is_none()) {
@@ -266,18 +270,25 @@ fn mp4_duration(path: &Path) -> Option<f64> {
     None
 }
 fn config(root: &Path) -> Result<Config> {
-    Ok(serde_yaml::from_reader(fs::File::open(
-        root.join("config.yaml"),
-    )?)?)
+    Ok(serde_yaml::from_str(&read_text(root.join("config.yaml"))?)?)
 }
 /// Refreshes the development copy from the installed app: settings, notes, and
 /// top-level JSON state (seen videos, uploads, cookies). Logs, backups, browser
 /// profiles, and diagnostics stay out; the videos folder is referenced, not copied.
 fn clone_installed_data(installed: &Path, dev: &Path) -> Result<()> {
+    if storage::clone_database(installed, dev)? { return Ok(()); }
     if !installed.join("config.yaml").exists() {
         return Ok(());
     }
     fs::create_dir_all(dev.join("state"))?;
+    // Before the installed migration, refresh dev from the legacy snapshot.
+    // Preserve any previous development database rather than mixing snapshots.
+    for suffix in ["", "-wal", "-shm"] {
+        let path = dev.join(format!("{}{}", storage::DATABASE, suffix));
+        if path.exists() {
+            fs::rename(&path, dev.join(format!("{}{}.before-refresh-{}", storage::DATABASE, suffix, chrono::Utc::now().timestamp_millis())))?;
+        }
+    }
     for name in ["config.yaml", "desktop.json", "todo-notes.txt"] {
         if installed.join(name).exists() {
             fs::copy(installed.join(name), dev.join(name)).with_context(|| format!("copy {name}"))?;
@@ -712,36 +723,44 @@ fn snapshot_data(app: &AppHandle, state: &Desktop) -> GuiResult<Value> {
             ));
         }
         let prefs = state.prefs.lock().unwrap().clone();
-        let metadata = fs::metadata(state.root.join("state/seen_videos.json")).ok();
-        let confirmed_metadata = fs::metadata(state.root.join("state/confirmed_unavailable.json")).ok();
+        // JSON mtimes freeze after migration. Revisions invalidate the library
+        // immediately for commits from either the desktop or its worker.
+        let metadata = storage::revision(&state.root.join("state/seen_videos.json"))?;
+        let confirmed_metadata = storage::revision(&state.root.join("state/confirmed_unavailable.json"))?;
         let confirmed = archiver_engine::db::video::confirmed_unavailable()?;
         let stamp = format!(
             "{:?}:{}:{:?}",
-            metadata.map(|m| (m.modified().ok(), m.len())),
+            metadata,
             cfg.download_dir,
-            confirmed_metadata.map(|m| (m.modified().ok(), m.len()))
+            confirmed_metadata
         );
         let mut cache = state.library.lock().unwrap();
         if cache
             .as_ref()
             .is_none_or(|c| c.stamp != stamp || c.built.elapsed() > Duration::from_secs(30))
         {
-            let history = read_json(&state.root.join("state/seen_videos.json"))?;
             let mut videos = Vec::new();
-            let map: HashMap<String, Vec<Video>> = serde_json::from_value(history)?;
+            let map = archiver_engine::db::video::read_snapshot()?;
             let mut total_bytes = 0u64;
+            let mut durations = state.durations.lock().unwrap();
+            let mut next_durations = HashMap::with_capacity(durations.len());
             for (source, records) in map {
                 for video in records {
                     let path = Path::new(&cfg.download_dir)
-                        .join(if video.is_fav {
-                            "favs"
-                        } else {
-                            &video.username
-                        })
+                        .join(cfg.video_folder(&video.username, video.is_fav))
                         .join(format!("{}.mp4", video.id));
                     let metadata = fs::metadata(&path).ok();
                     let size = metadata.as_ref().map(|m| m.len()).unwrap_or(0);
                     total_bytes += size;
+                    let duration = metadata.as_ref().and_then(|m| {
+                        let modified = m.modified().ok();
+                        let duration = match durations.get(&path) {
+                            Some(&(s, t, d)) if s == size && t == modified => d,
+                            _ => mp4_duration(&path),
+                        };
+                        next_durations.insert(path.clone(), (size, modified, duration));
+                        duration
+                    });
                     let status = match video.download_status {
                         DownloadStatus::Downloaded => {
                             if metadata.is_some() {
@@ -757,9 +776,11 @@ fn snapshot_data(app: &AppHandle, state: &Desktop) -> GuiResult<Value> {
                         DownloadStatus::DownloadFailed(count) => count,
                         _ => 0,
                     };
-                    videos.push(json!({ "id": video.id.to_string(), "creator": video.username, "source": source, "favorite": video.is_fav, "url": video.url, "status": status, "failures": failures, "resolution": video.resolution, "duration": mp4_duration(&path), "downloaded_at": video.download_date.map(|d| d.to_string()), "path": path, "bytes": size, "available": video.source_available, "confirmed_unavailable": confirmed.contains(&video.id.to_string()) }));
+                    videos.push(json!({ "id": video.id.to_string(), "creator": video.username, "source": source, "favorite": video.is_fav, "url": video.url, "status": status, "failures": failures, "resolution": video.resolution, "duration": duration, "downloaded_at": video.download_date.map(|d| d.to_string()), "path": path, "bytes": size, "available": video.source_available, "confirmed_unavailable": confirmed.contains(&video.id.to_string()) }));
                 }
             }
+            *durations = next_durations;
+            drop(durations);
             let mut videos = crate::library::deduplicate_videos(videos);
             videos.sort_by(|a, b| {
                 b["id"]
@@ -819,26 +840,34 @@ fn chrome_available() -> bool {
     })
 }
 #[tauri::command]
-fn save_config(app: AppHandle, state: State<Desktop>, value: Value) -> GuiResult<()> {
+fn save_config(app: AppHandle, state: State<Desktop>, mut value: Value) -> GuiResult<()> {
     gui((|| {
         let _guard = state.write_lock.lock().unwrap();
+        let old = config(&state.root)?;
+        // Folder aliases are edited in config.yaml only; keep them when the UI omits them.
+        if let Some(fields) = value.as_object_mut() {
+            if !fields.contains_key("folder_aliases") {
+                fields.insert(
+                    "folder_aliases".into(),
+                    serde_json::to_value(&old.folder_aliases)?,
+                );
+            }
+        }
         let parsed = validate_config(serde_json::from_value(value)?)?;
         fs::create_dir_all(&parsed.download_dir).context("Cannot write to that download folder")?;
-        let old = config(&state.root)?;
         if old.download_dir != parsed.download_dir {
             let runtime = state.runtime.lock().unwrap();
             if runtime.child.is_some() {
                 bail!("Stop the archiver before changing its download folder");
             }
-            let history = read_json(&state.root.join("state/seen_videos.json"))?;
-            let records: HashMap<String, Vec<Video>> = serde_json::from_value(history)?;
+            let records = archiver_engine::db::video::read_snapshot()?;
             if records
                 .values()
                 .flatten()
                 .filter(|v| matches!(v.download_status, DownloadStatus::Downloaded))
                 .any(|v| {
                     !Path::new(&parsed.download_dir)
-                        .join(if v.is_fav { "favs" } else { &v.username })
+                        .join(parsed.video_folder(&v.username, v.is_fav))
                         .join(format!("{}.mp4", v.id))
                         .is_file()
                 })
@@ -905,7 +934,7 @@ fn engine_action(
         let _guard = state.write_lock.lock().unwrap();
         let persist_watcher_state = matches!(
             action.as_str(),
-            "start" | "resume" | "check" | "restart" | "stop" | "pause"
+            "start" | "resume" | "check" | "restart" | "stop" | "pause" | "acknowledge-error"
         );
         let mut runtime = state.runtime.lock().unwrap();
         match action.as_str() {
@@ -928,7 +957,7 @@ fn engine_action(
             "confirm-unavailable" => {
                 if ids.is_empty() { bail!("Choose a failed video"); }
                 let records: HashMap<String, Vec<Video>> =
-                    serde_json::from_value(read_json(&state.root.join("state/seen_videos.json"))?)?;
+                    archiver_engine::db::video::read_snapshot()?;
                 if ids.iter().any(|id| !records.values().flatten().any(|video|
                     video.id.to_string() == *id && matches!(video.download_status, DownloadStatus::DownloadFailed(_)))) {
                     bail!("Only failed videos can be confirmed unavailable");
@@ -969,7 +998,7 @@ fn engine_action(
                 runtime.failures = 0;
                 fs::write(state.root.join("control/check-now"), "check")?;
             }
-            "restart" => {
+            "restart" | "acknowledge-error" => {
                 if !has_session(&state.root) {
                     bail!("Connect TikTok first");
                 }
@@ -977,6 +1006,10 @@ fn engine_action(
                     bail!("The app is exiting");
                 }
                 interrupt_worker(&mut runtime)?;
+                if action == "acknowledge-error" {
+                    archiver_engine::db::poll_health::acknowledge_failure()?;
+                    runtime.last_error = None;
+                }
                 archiver_engine::db::tray_state::set_polling_enabled(true)?;
                 runtime.wanted_watch = true;
                 runtime.failures = 0;
@@ -1030,7 +1063,7 @@ fn engine_action(
                     bail!("Connect TikTok first");
                 }
                 let records: HashMap<String, Vec<Video>> =
-                    serde_json::from_value(read_json(&state.root.join("state/seen_videos.json"))?)?;
+                    archiver_engine::db::video::read_snapshot()?;
                 if ids.iter().any(|id| {
                     !records.values().flatten().any(|video| {
                         video.id.to_string() == *id
@@ -1046,7 +1079,7 @@ fn engine_action(
                 let (username, id) = parse_video_input(input)
                     .ok_or_else(|| anyhow!("Paste a TikTok video link or video ID"))?;
                 let records: HashMap<String, Vec<Video>> =
-                    serde_json::from_value(read_json(&state.root.join("state/seen_videos.json"))?)?;
+                    archiver_engine::db::video::read_snapshot()?;
                 let job = if records.values().flatten().any(|video| video.id == id) {
                     // Known videos take the existing targeted retry path.
                     Job { mode: "retry".into(), ids: vec![id.to_string()] }
@@ -1106,7 +1139,7 @@ fn sign_out(state: State<Desktop>) -> GuiResult<()> {
 }
 #[tauri::command]
 fn get_config_yaml(state: State<Desktop>) -> GuiResult<String> {
-    gui(fs::read_to_string(state.root.join("config.yaml")).map_err(anyhow::Error::from))
+    gui(read_text(state.root.join("config.yaml")))
 }
 #[tauri::command]
 fn get_notes(state: State<Desktop>) -> GuiResult<String> {
@@ -1163,10 +1196,10 @@ fn open_location_blocking(
             "archive" => PathBuf::from(cfg.download_dir),
             "data" => state.root.clone(),
             "logs" => state.root.join("state"),
-            "config" => state.root.join("config.yaml"),
+            "config" => state.root.join(storage::DATABASE),
             "video" | "reveal" | "tiktok" => {
                 let map: HashMap<String, Vec<Video>> =
-                    serde_json::from_value(read_json(&state.root.join("state/seen_videos.json"))?)?;
+                    archiver_engine::db::video::read_snapshot()?;
                 let video = map
                     .iter()
                     .filter(|(key, _)| source.as_ref().is_none_or(|s| s == *key))
@@ -1182,12 +1215,9 @@ fn open_location_blocking(
                     app.opener().open_url(&video.url, None::<&str>)?;
                     return Ok(());
                 }
+                let folder = cfg.video_folder(&video.username, video.is_fav);
                 let path = PathBuf::from(&cfg.download_dir)
-                    .join(if video.is_fav {
-                        "favs"
-                    } else {
-                        &video.username
-                    })
+                    .join(folder)
                     .join(format!("{}.mp4", video.id));
                 if kind == "reveal" {
                     app.opener().reveal_item_in_dir(path)?;
@@ -1198,7 +1228,7 @@ fn open_location_blocking(
                 }
                 // Desktop playback opens the existing TMS library entry. The
                 // built-in preview, archive files, and engine remain unchanged.
-                let url = tms_video_url(Path::new(&cfg.download_dir), video)?;
+                let url = tms_video_url(Path::new(&cfg.download_dir), folder, video)?;
                 app.opener().open_url(url.as_str(), None::<&str>)?;
                 return Ok(());
             }
@@ -1210,17 +1240,12 @@ fn open_location_blocking(
     })())
 }
 
-fn tms_video_url(download_dir: &Path, video: &Video) -> Result<tauri::Url> {
+fn tms_video_url(download_dir: &Path, folder: &str, video: &Video) -> Result<tauri::Url> {
     let library = download_dir
         .file_name()
         .and_then(|name| name.to_str())
         .filter(|name| !name.is_empty())
         .ok_or_else(|| anyhow!("The archive folder needs a matching library in TMS"))?;
-    let folder = if video.is_fav {
-        "favs"
-    } else {
-        &video.username
-    };
     let filename = format!("{}.mp4", video.id);
     let media_path = format!("{library}/{folder}/{filename}");
     let mut media = tauri::Url::parse("http://localhost:3000/media/")?;
@@ -1253,10 +1278,10 @@ mod player_tests {
             123,
             "alice".into(),
         );
-        for (favorite, folder) in [(false, "alice"), (true, "favs")] {
+        for (favorite, folder) in [(false, "alice"), (true, "favs"), (false, "shared")] {
             video.is_fav = favorite;
-            let url =
-                tms_video_url(Path::new("C:/MediaServer/Tiktok Archiver"), &video).unwrap();
+            let url = tms_video_url(Path::new("C:/MediaServer/Tiktok Archiver"), folder, &video)
+                .unwrap();
             assert_eq!(url.origin().ascii_serialization(), "http://localhost:3000");
             assert_eq!(url.path(), "/watch");
             let params: HashMap<_, _> = url.query_pairs().into_owned().collect();
@@ -1600,6 +1625,13 @@ pub fn run() {
             fs::create_dir_all(root.join("state"))?; fs::create_dir_all(root.join("control"))?;
             // Only this desktop process and its children see the path overrides.
             std::env::set_var("TTA_DATA_DIR", &root);
+            // Fail startup visibly on a failed migration. Never run against an
+            // empty fallback store or write back to preserved legacy files.
+            if let Err(error) = storage::initialize(&root) {
+                fs::create_dir_all(root.join("diagnostics"))?;
+                fs::write(root.join("diagnostics/sqlite-startup-error.log"), format!("{} SQLite startup failed: {error:#}\nLegacy stores were not modified.\n", chrono::Utc::now()))?;
+                return Err(error.context("SQLite migration failed; legacy files are unchanged").into());
+            }
             // The monitor relaunches its executable after a non-zero exit, which
             // would restart a stopped dev build. Dev crashes print to the terminal.
             #[cfg(windows)]
@@ -1609,19 +1641,19 @@ pub fn run() {
                 }
             }
             let path = root.join("config.yaml");
-            if !path.exists() {
+            if !data_exists(&path)? {
                 let downloads = if cfg!(debug_assertions) { root.join("downloads") } else { app.path().video_dir()?.join("TikTok Archiver") };
                 let cfg = json!({ "accounts": [], "download_dir": downloads, "download_fav": false, "poll_accounts": true, "download_providers": ["ttsave", "documentaves"], "discord_uploads": {}, "discord_max_upload_bytes": 10000000 });
                 atomic_write_text(&path, &serde_yaml::to_string(&cfg)?)?;
             }
-            let prefs: Preferences = if root.join("desktop.json").exists() { serde_json::from_reader(fs::File::open(root.join("desktop.json"))?)? } else { Preferences::default() };
+            let prefs: Preferences = if data_exists(root.join("desktop.json"))? { serde_json::from_str(&read_text(root.join("desktop.json"))?)? } else { Preferences::default() };
             let mut runtime = Runtime::default(); runtime.last_success = last_successful_check(&root); runtime.run_durations = recent_run_durations(&root); runtime.wanted_watch = prefs.setup_complete && prefs.watcher_enabled && has_session(&root);
             // Dev shares the real videos folder and Discord webhooks with the
             // installed app, so it only runs when started from the UI.
             if cfg!(debug_assertions) { runtime.wanted_watch = false; }
             app.asset_protocol_scope().allow_directory(config(&root)?.download_dir, true)?;
             let show = !std::env::args().any(|s| s == "--background") || !prefs.setup_complete;
-            app.manage(Desktop { root, prefs: Mutex::new(prefs), runtime: Mutex::new(runtime), write_lock: Mutex::new(()), library: Mutex::new(None), resolution_scan: Mutex::new(ResolutionScan { last_scan: None, cursor: 0 }) });
+            app.manage(Desktop { root, prefs: Mutex::new(prefs), runtime: Mutex::new(runtime), write_lock: Mutex::new(()), library: Mutex::new(None), durations: Mutex::new(HashMap::new()), resolution_scan: Mutex::new(ResolutionScan { last_scan: None, cursor: 0 }) });
             // Installed desktops serve their embedded UI on loopback. Tailscale
             // Serve forwards remote HTTPS here without changing native startup.
             if !cfg!(debug_assertions) {

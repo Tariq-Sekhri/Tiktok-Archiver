@@ -71,7 +71,7 @@ fn run() {
         match event {
             Event::NewEvents(StartCause::Init) => {
                 tray_icon = match TrayIconBuilder::new()
-                    .with_tooltip("TTA — 0 new videos")
+                    .with_tooltip("TTA â€” 0 new videos")
                     .with_icon(icon_for(0))
                     .build()
                 {
@@ -225,7 +225,7 @@ fn refresh_menu(
     });
     stop_item.set_enabled(state.polling_enabled);
     start_item.set_enabled(!state.polling_enabled);
-    let _ = tray_icon.set_tooltip(Some(format!("TTA — {unread_total} new video(s)")));
+    let _ = tray_icon.set_tooltip(Some(format!("TTA â€” {unread_total} new video(s)")));
     let _ = tray_icon.set_icon(Some(icon_for(unread_total)));
 }
 
@@ -240,10 +240,21 @@ fn open_config() {
 }
 
 fn open_tms_folder(username: &str) {
-    let folder = if username == "fav" { "favs" } else { username };
+    let config = load_config().ok();
+    let library = config
+        .as_ref()
+        .and_then(|cfg| std::path::Path::new(&cfg.download_dir).file_name())
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "Tiktok Archiver".to_owned());
+    let folder = match &config {
+        Some(cfg) => cfg.video_folder(username, username == "fav").to_owned(),
+        None if username == "fav" => "favs".to_owned(),
+        None => username.to_owned(),
+    };
     let url = format!(
-        "http://localhost:3000/?folder=Tiktok%20Archiver%2F{}",
-        percent_encode(folder)
+        "http://localhost:3000/?folder={}%2F{}",
+        percent_encode(&library),
+        percent_encode(&folder)
     );
     if let Err(error) = Command::new("cmd.exe")
         .args(["/C", "start", "", &url])

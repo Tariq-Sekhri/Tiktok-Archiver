@@ -1,6 +1,5 @@
 use std::{
     collections::BTreeMap,
-    fs,
     path::PathBuf,
     sync::{Mutex, OnceLock},
 };
@@ -39,7 +38,7 @@ fn state_path() -> PathBuf {
 
 fn load_state(path: &PathBuf) -> Result<TrayState> {
     ensure_file(path, "{}\n")?;
-    Ok(fs::read(path)
+    Ok(crate::db::read_bytes(path)
         .ok()
         .and_then(|contents| serde_json::from_slice(&contents).ok())
         .unwrap_or_default())
@@ -51,6 +50,7 @@ fn with_state<T>(action: impl FnOnce(&mut TrayState) -> T) -> Result<T> {
         .lock()
         .expect("tray state mutex poisoned");
     let path = state_path();
+    if crate::db::storage::managed(&path) { return crate::db::storage::update::<TrayState, T>(&path, action); }
     let mut state = load_state(&path)?;
     let output = action(&mut state);
     atomic_write_text(&path, &serde_json::to_string_pretty(&state)?)?;

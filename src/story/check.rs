@@ -11,7 +11,7 @@ use crate::db::{atomic_write_text, config::Config, logger::Log, state_dir};
 use anyhow::{anyhow, Result};
 use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
-use std::{collections::HashMap, fs, path::Path};
+use std::{collections::HashMap, path::Path};
 
 /// Media links are refreshed at most this many times per Story per visit.
 const MAX_LINK_REFRESHES: u32 = 1;
@@ -56,10 +56,13 @@ fn checks_file() -> std::path::PathBuf {
 }
 
 pub fn load_checks() -> StoryChecks {
-    fs::read(checks_file()).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+    crate::db::read_bytes(checks_file()).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
 }
 
 fn save_check(username: &str, check: CreatorStoryCheck) -> Result<()> {
+    if crate::db::storage::managed(&checks_file()) {
+        return crate::db::storage::update::<StoryChecks, _>(&checks_file(), |checks| { checks.insert(username.to_string(), check); });
+    }
     let mut checks = load_checks();
     checks.insert(username.to_string(), check);
     atomic_write_text(&checks_file(), &serde_json::to_string_pretty(&checks)?)
@@ -67,6 +70,11 @@ fn save_check(username: &str, check: CreatorStoryCheck) -> Result<()> {
 
 /// Desktop Retry: the creator's next scheduled visit checks Stories again.
 pub fn clear_backoff(username: &str) -> Result<()> {
+    if crate::db::storage::managed(&checks_file()) {
+        return crate::db::storage::update::<StoryChecks, _>(&checks_file(), |checks| {
+            if let Some(check) = checks.get_mut(username) { check.next_check_at = None; check.consecutive_failures = 0; }
+        });
+    }
     let mut checks = load_checks();
     if let Some(check) = checks.get_mut(username) {
         check.next_check_at = None;

@@ -364,7 +364,8 @@ export default function App() {
       };
       if (action === "pause") return { ...s, paused: true, worker_running: false, stopping: false,
         preferences: { ...s.preferences, watcher_enabled: false } };
-      if (["resume", "start", "restart", "check"].includes(action)) return { ...s, paused: false,
+      if (["resume", "start", "restart", "check", "acknowledge-error"].includes(action)) return { ...s, paused: false,
+        ...(action === "acknowledge-error" ? { health: {}, last_error: undefined } : {}),
         worker_running: true, stopping: false, next_run_at: undefined, pending_mode: undefined,
         preferences: { ...s.preferences, watcher_enabled: true }, phase: "Starting the archiver" };
       if (action === "quit") return { ...s, quitting: true, worker_running: false };
@@ -627,6 +628,11 @@ export default function App() {
                     {health.streak_started_at && <> · Since {new Date(health.streak_started_at).toLocaleString()}</>}
                   </p>}
                   {health.last_error && <details><summary>Error details</summary><pre>{health.last_error}</pre></details>}
+                  <p>Reset the failure count to 0 and restart checking. New failures will be reported again.</p>
+                  <button disabled={busy || data.stopping || data.quitting}
+                    onClick={() => void task(() => action("acknowledge-error"))}>
+                    <Check size={16} /> OK, resume
+                  </button>
                 </div>
               </div>
             ) : data.last_error && (

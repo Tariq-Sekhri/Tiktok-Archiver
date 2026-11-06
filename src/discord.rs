@@ -34,6 +34,10 @@ struct UploadJob {
     status: UploadStatus,
     attempts: u32,
     message_id: Option<String>,
+    // Desktop safety: legacy jobs may have come from archive reconciliation.
+    // Only new provider completions carry affirmative upload provenance.
+    #[serde(default)]
+    fresh_download: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -43,6 +47,7 @@ enum UploadStatus {
     Uploaded,
     SkippedTooLarge,
     Failed,
+    SkippedExisting,
 }
 
 enum UploadResult {
@@ -60,11 +65,21 @@ fn queue() -> Result<&'static Mutex<BTreeMap<String, UploadJob>>> {
         return Ok(queue);
     }
     let path = queue_path();
-    let jobs = if path.exists() {
-        serde_json::from_slice(&fs::read(path)?).context("read Discord upload queue")?
+    let mut jobs: BTreeMap<String, UploadJob> = if crate::db::data_exists(&path)? {
+        serde_json::from_slice(&crate::db::read_bytes(&path)?).context("read Discord upload queue")?
     } else {
         BTreeMap::new()
     };
+    // Quarantine ambiguous pre-fix pending work before the worker can send it.
+    // Keep every receipt/key so restarting or rediscovering cannot replay it.
+    if jobs.values().any(|job| job.status == UploadStatus::Pending && !job.fresh_download) {
+        // SQLite migration already preserves the original queue unchanged.
+        if !crate::db::storage::managed(&path) {
+            fs::copy(&path, path.with_extension(format!("before-fresh-only-{}.json", chrono::Utc::now().timestamp_millis())))?;
+        }
+        suppress_legacy_pending(&mut jobs);
+        save_queue(&jobs)?;
+    }
     let _ = QUEUE.set(Mutex::new(jobs));
     Ok(QUEUE.get().expect("queue initialized"))
 }
@@ -73,7 +88,7 @@ fn save_queue(jobs: &BTreeMap<String, UploadJob>) -> Result<()> {
     atomic_write_text(&queue_path(), &serde_json::to_string_pretty(jobs)?)
 }
 
-/// Only called for newly completed downloads/links, never an archive-wide backfill.
+/// Only called for an actual completed provider download, never archive repair/links.
 pub fn enqueue_download(video: &Video) {
     if let Err(error) = enqueue(video) {
         Log::error(format!("Discord queue for video {}: {error:#}", video.id));
@@ -133,6 +148,7 @@ fn add_destination_jobs(
                 status: UploadStatus::Pending,
                 attempts: 0,
                 message_id: None,
+                fresh_download: true,
             },
         );
     }
@@ -147,7 +163,15 @@ fn upload_source(video: &Video) -> &str {
 }
 
 fn can_attempt(job: &UploadJob, user: &DiscordUploadConfig) -> bool {
-    user.enabled && job.status == UploadStatus::Pending && job.attempts == 0
+    user.enabled && job.fresh_download && job.status == UploadStatus::Pending && job.attempts == 0
+}
+
+fn suppress_legacy_pending(jobs: &mut BTreeMap<String, UploadJob>) {
+    for job in jobs.values_mut() {
+        if job.status == UploadStatus::Pending && !job.fresh_download {
+            job.status = UploadStatus::SkippedExisting;
+        }
+    }
 }
 
 fn upload_key(source: &str, webhook: &str, id: i64) -> String {
@@ -522,6 +546,34 @@ mod tests {
     }
 
     #[test]
+    fn legacy_backlog_is_suppressed_without_losing_receipts_or_allowing_reenqueue() {
+        let legacy = r#"{"id":123,"username":"alice","url":"","path":"old.mp4","status":"pending","attempts":0,"message_id":null}"#;
+        let old: UploadJob = serde_json::from_str(legacy).unwrap();
+        let destination = DiscordUploadConfig {
+            enabled: true, webhook_url: "https://discord.com/api/webhooks/456/token".into(),
+            ..Default::default()
+        };
+        assert!(!can_attempt(&old, &destination));
+        let key = upload_key("alice", &destination.webhook_url, 123);
+        let mut jobs = BTreeMap::from([(key.clone(), old)]);
+        let video = Video::new(String::new(), 124, "alice".into());
+        add_destination_jobs(&mut jobs, &video, Path::new("new.mp4"), &[destination.clone()]);
+        suppress_legacy_pending(&mut jobs);
+        let new_key = upload_key("alice", &destination.webhook_url, 124);
+        assert!(can_attempt(&jobs[&new_key], &destination));
+        assert!(jobs[&key].status == UploadStatus::SkippedExisting);
+        let old_video = Video::new(String::new(), 123, "alice".into());
+        add_destination_jobs(&mut jobs, &old_video, Path::new("copy.mp4"), &[destination.clone()]);
+        let restarted: BTreeMap<String, UploadJob> = serde_json::from_str(&serde_json::to_string(&jobs).unwrap()).unwrap();
+        assert!(!can_attempt(&restarted[&key], &destination));
+        assert!(can_attempt(&restarted[&new_key], &destination));
+        jobs.get_mut(&new_key).unwrap().status = UploadStatus::Uploaded;
+        jobs.get_mut(&new_key).unwrap().message_id = Some("receipt".into());
+        suppress_legacy_pending(&mut jobs);
+        assert_eq!(jobs[&new_key].message_id.as_deref(), Some("receipt"));
+    }
+
+    #[test]
     fn attempted_and_failed_uploads_are_never_eligible_after_restart() {
         let user = DiscordUploadConfig {
             nickname: String::new(),
@@ -537,6 +589,7 @@ mod tests {
             status: UploadStatus::Pending,
             attempts: 0,
             message_id: None,
+            fresh_download: true,
         };
         assert!(can_attempt(&job, &user));
         assert!(!can_attempt(&job, &DiscordUploadConfig::default()));

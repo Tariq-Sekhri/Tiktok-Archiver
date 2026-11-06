@@ -105,7 +105,12 @@ pub fn continuous_queue() {
             propagate_hardlinks(&mut seen)?;
             if seen != before_links { save_all(&seen)?; }
             let now = Instant::now();
-            retry_after.retain(|_, deadline| *deadline > now);
+            // A manual Retry resets a video to NotDownloaded; it must not wait
+            // out the automatic backoff left by its earlier failures.
+            let reset: std::collections::HashSet<i64> = seen.values().flatten()
+                .filter(|video| video.download_status == crate::db::video::DownloadStatus::NotDownloaded)
+                .map(|video| video.id).collect();
+            retry_after.retain(|id, deadline| *deadline > now && !reset.contains(id));
             let mut queue: Vec<_> = seen.iter().flat_map(|(source, videos)| {
                 videos.iter().enumerate().filter(|(_, v)| v.is_pending()
                     && !retry_after.contains_key(&v.id))
@@ -119,7 +124,15 @@ pub fn continuous_queue() {
             let result = run_download_queue(&mut seen,
                 queue.into_iter().map(|(_, source, index)| (source, index)).collect(),
                 "independent queue");
-            for id in ids { retry_after.insert(id, Instant::now() + Duration::from_secs(60)); }
+            for id in ids {
+                let failures = seen.values().flatten().find(|video| video.id == id)
+                    .and_then(|video| match video.download_status {
+                        crate::db::video::DownloadStatus::DownloadFailed(n) if video.is_pending() => Some(n),
+                        _ => None,
+                    })
+                    .unwrap_or(0);
+                retry_after.insert(id, Instant::now() + retry_delay(failures));
+            }
             result
         })();
         if let Err(error) = result { Log::error(format!("independent download queue: {error:#}")); }
@@ -128,6 +141,19 @@ pub fn continuous_queue() {
 }
 
 const IDLE_QUEUE_RELOAD: Duration = Duration::from_secs(30);
+
+/// Desktop: a fixed 60s retry let all five automatic attempts happen within
+/// minutes, so a short network or provider outage permanently retired every
+/// pending video. Back off by attempt so five failures span about 8.5 hours.
+fn retry_delay(failures: u8) -> Duration {
+    Duration::from_secs(match failures {
+        0 => 60,
+        1 => 5 * 60,
+        2 => 30 * 60,
+        3 => 2 * 60 * 60,
+        _ => 6 * 60 * 60,
+    })
+}
 type StoreStamp = (Option<std::time::SystemTime>, u64);
 
 fn store_stamp() -> Option<StoreStamp> {
@@ -300,7 +326,7 @@ fn run_download_queue(
             !rejected_by_ttsave.contains(&snapshot.id) || !matches!(provider, DownloadProvider::TTSave)
         }).collect();
         match download_video_from_providers(&snapshot, &item_providers) {
-            Ok(()) => record_downloaded(seen_vids, source_key, *video_index, &snapshot, started)?,
+            Ok(fresh_download) => record_downloaded(seen_vids, source_key, *video_index, &snapshot, started, fresh_download)?,
             Err(error) => {
                 if !is_missing_profile_card_error(&error) {
                     errors.push(format!("video {}: {error:#}", snapshot.id));
@@ -366,6 +392,7 @@ fn record_downloaded(
     video_index: usize,
     snapshot: &Video,
     started: Instant,
+    fresh_download: bool,
 ) -> Result<()> {
     let entry = &mut seen_vids.get_mut(source_key).expect("source key exists")[video_index];
     entry.download_status = Downloaded;
@@ -373,7 +400,9 @@ fn record_downloaded(
     entry.browser_download_attempted = true;
     entry.download_date = Some(chrono::Local::now().naive_local());
     record_resolution(entry);
-    crate::discord::enqueue_download(entry);
+    // Desktop reconciliation must never turn an archived file into a Discord
+    // upload. Only an actual provider transfer authorizes a new upload.
+    if fresh_download { crate::discord::enqueue_download(entry); }
     propagate_hardlinks_for_id(seen_vids, snapshot.id)?;
     let tray_source = if source_key == "favorite" {
         "fav"
@@ -469,7 +498,7 @@ fn download_queue_over_http(
                         "Video {} downloaded through TTSave direct ({bytes} bytes)",
                         snapshot.id
                     ));
-                    record_downloaded(seen_vids, source_key, *index, snapshot, started)?;
+                    record_downloaded(seen_vids, source_key, *index, snapshot, started, true)?;
                     save_all(seen_vids).context("save database after direct download")?;
                     crate::db::poll_health::record_download_success();
                 }
@@ -621,7 +650,7 @@ fn is_missing_profile_card_error(error: &anyhow::Error) -> bool {
 fn download_video_from_providers(
     video: &Video,
     providers: &[DownloadProvider],
-) -> Result<()> {
+) -> Result<bool> {
     let target = video.file_path()?;
     Log::dev(format!(
         "[browser-download] video {} target={} favorite={}",
@@ -631,10 +660,11 @@ fn download_video_from_providers(
     ));
     if target.is_file() {
         Log::info(format!("Video {} already on disk", video.id));
-        return Ok(());
+        return Ok(false);
     }
     if let Some(existing) = existing_video_path(video)? {
-        return link_video_to(existing, target, video.id);
+        link_video_to(existing, target, video.id)?;
+        return Ok(false);
     }
     if let Some(parent) = target.parent() {
         fs::create_dir_all(parent)?;
@@ -646,6 +676,14 @@ fn download_video_from_providers(
     let mut downloader = None;
     for provider in providers {
         let result = match provider {
+            // Desktop: the Documentaves browser flow always ends in an error
+            // (its HD redirect never becomes a Chrome download), yet each try
+            // launched Chrome and waited up to ~55s. Skip it until it can save
+            // a file; quality upgrades still use its HTTP route.
+            DownloadProvider::Documentaves => {
+                failures.push(format!("{}: browser download not supported yet (skipped)", provider.name()));
+                continue;
+            }
             DownloadProvider::YtDlp => ytdlp::download(&video.url, video.id, &target),
             _ => (|| {
                 if downloader.is_none() {
@@ -663,7 +701,7 @@ fn download_video_from_providers(
                     provider.name(),
                     bytes
                 ));
-                return Ok(());
+                return Ok(true);
             }
             Err(error) => {
                 Log::error(format!(
@@ -961,7 +999,7 @@ fn link_existing_source(
                     video.source_available = true;
                     video.browser_download_attempted = true;
                     video.download_date = Some(chrono::Local::now().naive_local());
-                    crate::discord::enqueue_download(video);
+                    // Existing archive reconciliation is local only, never Discord backfill.
                 }
                 record_resolution(video);
                 continue;
@@ -974,7 +1012,7 @@ fn link_existing_source(
             video.source_available = true;
             video.browser_download_attempted = true;
             video.download_date = Some(chrono::Local::now().naive_local());
-            crate::discord::enqueue_download(video);
+            // A hardlink reuses an old download; it must never enqueue an upload.
             record_resolution(video);
         }
     }
@@ -993,6 +1031,47 @@ fn record_resolution(video: &mut Video) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires an isolated TTA_DATA_DIR with a fake enabled Discord destination; never sends HTTP"]
+    fn archive_reconciliation_never_queues_existing_files() {
+        let root = PathBuf::from(std::env::var("TTA_DATA_DIR").expect("isolated test root"));
+        let config = crate::db::config::load_config().unwrap();
+        assert_eq!(config.discord_uploads["alice"][0].webhook_url, "https://discord.com/api/webhooks/456/test-only");
+        let queue_path = root.join("state/discord_uploads.json");
+        assert!(!crate::db::data_exists(&queue_path).unwrap());
+        let old = Video::new(String::new(), 123, "alice".into());
+        let old_path = old.file_path().unwrap();
+        fs::create_dir_all(old_path.parent().unwrap()).unwrap();
+        fs::write(&old_path, b"old archive fixture").unwrap();
+        let mut favorite = old.clone();
+        favorite.is_fav = true;
+        let mut seen = HashMap::from([("alice".into(), vec![old.clone()]), ("favorite".into(), vec![favorite])]);
+        propagate_hardlinks(&mut seen).unwrap();
+        assert!(seen.values().flatten().all(|video| video.download_status == Downloaded));
+        assert!(!crate::db::data_exists(&queue_path).unwrap(), "neither an existing target nor a new hardlink may enqueue");
+        // Provider fallback also returns a distinct reuse result for both paths.
+        assert!(!download_video_from_providers(&old, &[]).unwrap());
+        fs::remove_file(seen["favorite"][0].file_path().unwrap()).unwrap();
+        assert!(!download_video_from_providers(&seen["favorite"][0], &[]).unwrap());
+        record_downloaded(&mut seen, "alice", 0, &old, Instant::now(), false).unwrap();
+        assert!(!crate::db::data_exists(&queue_path).unwrap());
+        let fresh = Video::new(String::new(), 124, "alice".into());
+        fs::write(fresh.file_path().unwrap(), b"new download fixture").unwrap();
+        seen.get_mut("alice").unwrap().push(fresh.clone());
+        record_downloaded(&mut seen, "alice", 1, &fresh, Instant::now(), true).unwrap();
+        let jobs: serde_json::Value = serde_json::from_slice(&crate::db::read_bytes(queue_path).unwrap()).unwrap();
+        assert_eq!(jobs.as_object().unwrap().len(), 1);
+        assert_eq!(jobs["456::124"]["fresh_download"], true);
+        assert_eq!(jobs["456::124"]["status"], "pending");
+    }
+
+    #[test]
+    fn automatic_retries_back_off_so_short_outages_do_not_exhaust_them() {
+        let total: Duration = (1..crate::db::video::MAX_DOWNLOAD_FAILURES).map(retry_delay).sum();
+        assert!(total >= Duration::from_secs(8 * 60 * 60));
+        assert_eq!(retry_delay(0), Duration::from_secs(60));
+    }
 
     #[test]
     fn recognizes_mp4_file_type_box() {

@@ -216,7 +216,7 @@ fn reconcile_file() -> std::path::PathBuf {
 }
 
 fn load_reconcile() -> HashMap<String, Option<chrono::DateTime<chrono::Utc>>> {
-    std::fs::read(reconcile_file()).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+    crate::db::read_bytes(reconcile_file()).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
 }
 
 fn is_reconcile_due(last: Option<&Option<chrono::DateTime<chrono::Utc>>>, now: chrono::DateTime<chrono::Utc>) -> bool {
@@ -295,9 +295,12 @@ pub fn scroll_while_new_video(
         // videos just because the optional deeper scan cannot continue.
         let html = match get_content_with_timeout(session, Duration::from_secs(12)) {
             Ok(html) => html,
-            Err(error) if !new_vids.is_empty() => {
-                Log::error(format!(
-                    "[scroll/{label}] pass {pass}: page HTML read failed after finding {} new video(s); preserving them for download: {error:#}",
+            // Desktop reconciliation also scrolls past known posts. A later
+            // timeout must preserve that valid first viewport even with no new
+            // IDs; otherwise the same optional deep scan fails every poll.
+            Err(error) if pass > 1 => {
+                Log::info(format!(
+                    "[scroll/{label}] pass {pass}: partial scan after finding {} new video(s); preserving the completed viewport(s): {error:#}",
                     new_vids.len()
                 ));
                 partial = Some(format!(
@@ -379,7 +382,7 @@ fn get_content_with_timeout(session: &BrowserSession, timeout: Duration) -> Resu
     let tab = session.tab()?.clone();
     let (tx, rx) = mpsc::channel();
     thread::spawn(move || {
-        let result = tab.get_content().context("get_content");
+        let result = crate::browser::page_html(&tab).context("get_content");
         let _ = tx.send(result);
     });
     match rx.recv_timeout(timeout) {

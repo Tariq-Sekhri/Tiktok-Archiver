@@ -51,7 +51,7 @@ pub fn kill_chrome_for_profile(profile: &Path) -> Result<usize> {
 
 pub fn record_poll_success() {
     let path = state_path();
-    if path.exists() {
+    if crate::db::data_exists(&path).unwrap_or(false) {
         if let Err(e) = save(&CriticalRecoveryState::default()) {
             eprintln!(
                 "[CriticalRecovery] failed to clear recovery state after a successful poll: {e:#}"

@@ -79,6 +79,10 @@ pub fn run_worker(args: &[String]) -> anyhow::Result<()> {
                 // terminate both and their child processes together.
                 std::thread::Builder::new().name("download-queue".into())
                     .spawn(download::continuous_queue)?;
+                // Resolution upgrades run beside discovery instead of
+                // extending every poll cycle by up to 180 seconds.
+                std::thread::Builder::new().name("quality-checks".into())
+                    .spawn(quality::continuous_checks)?;
                 core::default_loop().await;
                 drop(lock);
                 Ok(())

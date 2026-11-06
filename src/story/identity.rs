@@ -5,7 +5,7 @@ use crate::db::{atomic_write_text, state_dir};
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use std::{fs, path::PathBuf};
+use std::path::PathBuf;
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 pub struct CreatorIdentity {
@@ -152,10 +152,10 @@ fn identities_file() -> PathBuf {
 
 pub fn load_identities() -> Result<IdentityStore> {
     let path = identities_file();
-    if !path.exists() {
+    if !crate::db::data_exists(&path)? {
         return Ok(IdentityStore::default());
     }
-    serde_json::from_slice(&fs::read(path)?).context("load creator_identities.json")
+    serde_json::from_slice(&crate::db::read_bytes(path)?).context("load creator_identities.json")
 }
 
 pub fn save_identities(store: &IdentityStore) -> Result<()> {

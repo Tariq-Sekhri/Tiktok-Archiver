@@ -341,7 +341,7 @@ impl BrowserSession {
                 .value
                 .and_then(|value| value.as_u64());
 
-            let html = tab.get_content()?;
+            let html = page_html(&tab)?;
             let mut candidates = exact_video_candidates_from_html(&html, video_id)?;
             let current_sources = tab
                 .evaluate(
@@ -391,6 +391,31 @@ impl BrowserSession {
     }
 }
 
+/// Full page HTML, like `Tab::get_content`, but with lone UTF-16 surrogates
+/// replaced in the page. TikTok truncates emoji in SEO descriptions (seen on
+/// @upnori: "Thank you for 100k \ud83e..."); Chrome sends the lone half as a
+/// `\ud83e` JSON escape, serde_json rejects it, and headless_chrome silently
+/// drops the whole reply, so `get_content` hangs until its timeout.
+pub fn page_html(tab: &headless_chrome::Tab) -> Result<String> {
+    let html = tab
+        .evaluate(
+            r#"(() => {
+                let html = '';
+                if (document.doctype) html = new XMLSerializer().serializeToString(document.doctype);
+                if (document.documentElement) html += document.documentElement.outerHTML;
+                return typeof html.toWellFormed === 'function'
+                    ? html.toWellFormed()
+                    : html.replace(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g, '�');
+            })()"#,
+            false,
+        )?
+        .value
+        .ok_or_else(|| anyhow!("page HTML evaluation returned nothing"))?;
+    html.as_str()
+        .map(str::to_string)
+        .ok_or_else(|| anyhow!("page HTML evaluation did not return a string"))
+}
+
 pub fn dump_html_if_dev(session: &BrowserSession, action: &str) {
     if !dev_mode_enabled() {
         return;
@@ -402,7 +427,7 @@ pub fn dump_html_if_dev(session: &BrowserSession, action: &str) {
             return;
         }
     };
-    let html = match tab.get_content() {
+    let html = match page_html(tab) {
         Ok(html) => html,
         Err(error) => {
             Log::dev(format!(
@@ -1285,7 +1310,7 @@ fn inject_cookies(
 //v0
 pub fn load_cookie_params() -> Result<Vec<CookieParam>> {
     let path = cookies_path()?;
-    let content = fs::read_to_string(&path)?;
+    let content = crate::db::read_text(&path)?;
     let data: serde_json::Value = serde_json::from_str(&content)?;
     let cookies = data
         .get("cookies")
@@ -1382,7 +1407,9 @@ pub fn log_auth_storage_status() {
     Log::dev(format!("[auth] state directory: {}", dir.display()));
     Log::dev(format!("[auth] cookies file: {}", cookies_path.display()));
 
-    if let Ok(meta) = fs::metadata(&cookies_path) {
+    if crate::db::storage::managed(&cookies_path) {
+        Log::dev("[auth] saved cookies are read from SQLite; legacy cookie file is preserved".into());
+    } else if let Ok(meta) = fs::metadata(&cookies_path) {
         if let Ok(modified) = meta.modified() {
             if let Ok(duration) = modified.elapsed() {
                 Log::dev(format!(
@@ -1464,7 +1491,7 @@ pub fn cookie_to_param(
 
 //v0
 pub fn cookies_have_any(path: &PathBuf) -> bool {
-    let content = match fs::read_to_string(path) {
+    let content = match crate::db::read_text(path) {
         Ok(c) => c,
         Err(_) => return false,
     };

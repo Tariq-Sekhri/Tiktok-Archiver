@@ -7,6 +7,7 @@ pub mod logger;
 pub mod poll_health;
 pub mod tray_state;
 pub mod video;
+pub mod storage;
 
 use crate::{
     browser::{cookies_have_any, log_auth_storage_status},
@@ -57,6 +58,10 @@ pub fn state_dir() -> PathBuf {
 
 //v1
 pub fn ensure_file(path: &PathBuf, default_contents: &str) -> Result<()> {
+    // Desktop state lives in SQLite; legacy paths are import-only identifiers.
+    if storage::managed(path) {
+        return storage::ensure(path, default_contents);
+    }
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
@@ -72,6 +77,10 @@ pub fn ensure_file(path: &PathBuf, default_contents: &str) -> Result<()> {
 
 //v1
 pub fn atomic_write_text(path: &Path, contents: &str) -> Result<()> {
+    // Keep all desktop/worker writes off the preserved migration source files.
+    if storage::managed(path) {
+        return storage::write(path, contents);
+    }
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
@@ -92,6 +101,19 @@ pub fn atomic_write_text(path: &Path, contents: &str) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Shared reads keep the desktop and worker on the same SQLite source of truth.
+pub fn read_text(path: impl AsRef<Path>) -> Result<String> {
+    let path = path.as_ref();
+    if storage::managed(path) { storage::read(path) } else { Ok(fs::read_to_string(path)?) }
+}
+pub fn read_bytes(path: impl AsRef<Path>) -> Result<Vec<u8>> {
+    Ok(read_text(path)?.into_bytes())
+}
+pub fn data_exists(path: impl AsRef<Path>) -> Result<bool> {
+    let path = path.as_ref();
+    if storage::managed(path) { storage::exists(path) } else { Ok(path.exists()) }
 }
 
 //v1

@@ -3,7 +3,6 @@ use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::env;
-use std::fs;
 use std::path::{Path, PathBuf};
 
 #[derive(Serialize, Deserialize)]
@@ -52,6 +51,11 @@ pub struct Config {
     /// Creator username -> explicit Story choice. Missing entries mean off.
     #[serde(default)]
     pub story_creators: HashMap<String, bool>,
+    /// Creator username -> folder name inside download_dir. Lets several
+    /// accounts (or a renamed folder shared with other apps) save together.
+    /// Missing entries use the username, so existing archives are unchanged.
+    #[serde(default)]
+    pub folder_aliases: HashMap<String, String>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -85,6 +89,18 @@ impl Config {
             .get(source)
             .copied()
             .unwrap_or(true)
+    }
+
+    /// Folder inside download_dir that holds this video's file.
+    pub fn video_folder<'a>(&'a self, username: &'a str, is_fav: bool) -> &'a str {
+        if is_fav {
+            return "favs";
+        }
+        self.folder_aliases
+            .get(username)
+            .map(String::as_str)
+            .filter(|folder| !folder.trim().is_empty())
+            .unwrap_or(username)
     }
 
     pub fn stories_enabled_for(&self, username: &str) -> bool {
@@ -196,6 +212,22 @@ mod interval_tests {
     }
 
     #[test]
+    fn folder_aliases_redirect_creators_but_not_favorites() {
+        let config: Config = serde_json::from_value(serde_json::json!({
+            "accounts": ["alt", "main"],
+            "download_dir": "downloads",
+            "folder_aliases": {"alt": "main", "blank": " "}
+        }))
+        .unwrap();
+        assert_eq!(config.video_folder("alt", false), "main");
+        assert_eq!(config.video_folder("main", false), "main");
+        assert_eq!(config.video_folder("blank", false), "blank");
+        assert_eq!(config.video_folder("alt", true), "favs");
+        let old: Config = serde_json::from_str(r#"{"accounts":[],"download_dir":"downloads"}"#).unwrap();
+        assert!(old.folder_aliases.is_empty());
+    }
+
+    #[test]
     fn invalid_intervals_are_rejected_before_the_worker_runs() {
         for minutes in [0, 61, 65535] {
             let value = serde_json::json!({"accounts":[],"download_dir":"downloads","poll_interval_minutes":minutes});
@@ -218,8 +250,7 @@ fn default_download_providers() -> Vec<String> {
 
 pub fn load_config() -> Result<Config> {
     let path = config_file()?;
-    let file = fs::File::open(&path)?;
-    Ok(serde_yaml::from_reader(&file)?)
+    Ok(serde_yaml::from_str(&crate::db::read_text(&path)?)?)
 }
 
 pub fn config_file() -> Result<PathBuf> {
